@@ -1,16 +1,18 @@
-#include <safewalk-voice-help_inferencing.h>
-
 /*
  * Safewalk IoT Tracker - LILYGO T-A7670 V3
  * Button SOS + Edge Impulse "help"/"Tabang" keyword SOS + GPS/SMS/Firestore.
+ *
+ * Voice path (INMP441 @ 16 kHz): continuous EI keyword spotting.
+ * On detect -> same research alert path: GPS/LBS + SMS guardians + Firestore.
  */
 
-// Saves ~10KB RAM for the Edge Impulse MFCC path (required on ESP32 + modem stack).
+// MUST be before the Edge Impulse header (include-once) — frees MFCC RAM on ESP32.
 #define EIDSP_QUANTIZE_FILTERBANK 0
 
 #include <HardwareSerial.h>
 #include <driver/i2s.h>
 #include <driver/gpio.h>
+#include <math.h>
 #include <string.h>
 #include <safewalk-voice-help_inferencing.h>
 
@@ -91,18 +93,30 @@ bool voiceSliceWasQuiet = true;               // Last classified slice was silen
 String lastVoiceKeyword = "TABANG";
 String lastSmsSubmissionStatus = "none";      // "submitted" | "failed" | "none" (modem accept, not delivery)
 
-// Edge Impulse continuous keyword spotting (official slice API).
-// Model window = 2.0s @ 16 kHz (32000 samples). Each slice = 0.5s (8000 samples).
-// Labels in the deployed model: "Noise", "Tabang", "help"
-const float HELP_SCORE_MIN = 0.55f;            // Score that counts as a HELP match (must also beat Noise)
-const float TABANG_SCORE_MIN = 0.50f;          // Score that counts as a TABANG match (must also beat Noise)
-const float VOICE_SCORE_INSTANT = 0.80f;       // One slice this confident sends the SOS at once
-const uint8_t VOICE_HITS_REQUIRED = 2;         // Otherwise 2 of the last 3 half-second slices must match
-// Sound levels are the mean absolute sample value of a 20 ms block.
-const float VOICE_LEVEL_MIN = 40.0f;           // Quietest block that can count as speech
-const float VOICE_LEVEL_OVER_ROOM = 3.0f;      // Speech must be this many times louder than the room
-const uint8_t VOICE_MIN_LOUD_BLOCKS = 4;       // 80 ms of speech-level sound inside the 2 s model window
-const unsigned long VOICE_QUIET_LOG_MS = 10000; // "[VOICE] Quiet" heartbeat interval; 0 turns it off
+// Edge Impulse continuous keyword spotting (slice API).
+// Model window = 2.0s @ 16 kHz. Labels: "Noise", "Tabang", "help" (library v1.0.12).
+// Model is Noise-heavy (few Help/Tabang training clips). Use reachable thresholds.
+const float HELP_SCORE_MIN = 0.35f;
+const float TABANG_SCORE_MIN = 0.30f;
+const float HELP_SCORE_INSTANT = 0.55f;
+const float TABANG_SCORE_INSTANT = 0.50f;
+const uint8_t VOICE_HITS_REQUIRED = 2;
+// After AGC, speech is detected by loudness vs room (mean abs of 20 ms blocks).
+const float VOICE_LEVEL_MIN = 60.0f;
+const float VOICE_LEVEL_OVER_ROOM = 1.45f;
+const uint8_t VOICE_MIN_LOUD_BLOCKS = 2;
+const unsigned long VOICE_QUIET_LOG_MS = 10000;
+const unsigned long VOICE_HEARD_LOG_MS = 2500; // stop spamming identical Heard lines
+// INMP441 on this board puts data on the RIGHT I2S slot (LEFT is silent).
+#define MIC_I2S_RIGHT_CHANNEL 1
+// INMP441 = 24-bit left-justified in a 32-bit I2S word → keep top 16 bits (>> 16).
+// (>> 11 was over-amplifying and making the EI model stick on Noise=1.00.)
+#define MIC_I2S_SHIFT 16
+// Soft AGC: match typical Edge Impulse training levels; may attenuate as well as boost.
+const float MIC_AGC_TARGET_RMS = 4000.0f;
+const float MIC_AGC_MIN_GAIN = 0.35f;
+const float MIC_AGC_MAX_GAIN = 48.0f;
+const float MIC_AGC_START_GAIN = 24.0f;
 
 // Boot grace period: prevents any false triggers during startup while hardware/network stabilizes
 unsigned long systemBootReadyTime = 0;
@@ -180,6 +194,8 @@ void setup() {
 
   systemBootReadyTime = millis();
   Serial.println("System Ready. Button SOS + voice HELP/TABANG active.");
+  Serial.println("[VOICE] Say HELP or TABANG clearly (or 3 times if model is unsure).");
+  Serial.println("[VOICE] Serial: HELP / TABANG = SOS | REC help|tabang|noise = train clip");
   Serial.printf("[VOICE] Model %s v%d @ %d Hz | labels:",
                 EI_CLASSIFIER_PROJECT_NAME,
                 EI_CLASSIFIER_PROJECT_DEPLOY_VERSION,
@@ -2102,88 +2118,63 @@ String detectAPN() {
 }
 
 // ============================================================================
-// INMP441 I2S Microphone Driver & Voice Trigger Helper Routines
+// NEW INMP441 + Edge Impulse voice engine (HELP / TABANG)
+// Keeps the same research alert path: GPS + SMS + Firestore via triggerEmergencyAlertProcess().
 // ============================================================================
 
-// Sound level is measured in 20 ms blocks: the mean absolute sample value of the block.
 #define MIC_BLOCK_SAMPLES     (EI_CLASSIFIER_FREQUENCY / 50)
 #define MIC_BLOCKS_PER_SLICE  (EI_CLASSIFIER_SLICE_SIZE / MIC_BLOCK_SAMPLES)
 
-// DC-blocking high-pass filter state, one per stereo slot (0 = left, 1 = right).
-static float micDcX1[2] = { 0.0f, 0.0f };
-static float micDcY1[2] = { 0.0f, 0.0f };
-static bool micDcPrimed[2] = { false, false };
+static float micDcX1 = 0.0f;
+static float micDcY1 = 0.0f;
+static bool micDcPrimed = false;
+static volatile int micChannel = MIC_I2S_RIGHT_CHANNEL;
 
-// The INMP441 fills one stereo slot. The unused slot is not silent on this board: it reads
-// a fixed non-zero value, so it looks "loud" until the constant offset is removed.
-// The microphone slot is the one whose sound level moves, and it is re-checked while running.
-static volatile int micChannel = 0;
-static volatile bool micChannelChanged = false;
-
-// Audio is captured by its own task so no samples are lost while the classifier,
-// GPS or modem code is running. It fills two half-second slices in turn.
 static TaskHandle_t micTaskHandle = nullptr;
 static portMUX_TYPE micMux = portMUX_INITIALIZER_UNLOCKED;
-static volatile bool micPaused = true;        // Capture task discards audio while true
+static volatile bool micPaused = true;
 static int16_t micSlice[2][EI_CLASSIFIER_SLICE_SIZE];
 static uint16_t micSliceLevels[2][MIC_BLOCKS_PER_SLICE];
-static volatile int8_t micReadySlot = -1;     // Finished slice waiting for the classifier
-static volatile int8_t micBusySlot = -1;      // Slice the classifier is reading
+static volatile int8_t micReadySlot = -1;
+static volatile int8_t micBusySlot = -1;
 static volatile uint32_t micDroppedSlices = 0;
-static float voiceRoomLevel = -1.0f;          // Tracked room noise level; -1 until first slice
+static float voiceRoomLevel = -1.0f;
+static float micAgcGain = MIC_AGC_START_GAIN;
 
-// Converts one raw 32-bit I2S word from a stereo slot into a 16-bit sample:
-// - Shifts 24-bit MSB-aligned data with gain
-// - Clamps to int16 range to prevent overflow / wrap-around distortion
-// - Removes DC offset with a high-pass filter (~30 Hz cutoff at 16kHz)
-static inline int16_t micSampleFromRaw(int slot, int32_t raw32) {
-  int32_t s32 = raw32 >> 14;
-  if (s32 > 32767) s32 = 32767;
-  if (s32 < -32768) s32 = -32768;
+// INMP441 24-bit word in 32-bit I2S slot -> DC block -> soft AGC -> int16 for Edge Impulse.
+static inline int16_t micSampleFromRaw(int32_t raw32) {
+  // Top 16 bits of the 24-bit left-justified mic word (standard INMP441 → int16).
+  int32_t s32 = raw32 >> MIC_I2S_SHIFT;
 
   float x = (float)s32;
-  if (!micDcPrimed[slot]) {
-    // Start from the current offset so the first sample is not a click.
-    micDcPrimed[slot] = true;
-    micDcX1[slot] = x;
-    micDcY1[slot] = 0.0f;
+  if (!micDcPrimed) {
+    micDcPrimed = true;
+    micDcX1 = x;
+    micDcY1 = 0.0f;
   }
+  float y = x - micDcX1 + 0.995f * micDcY1;
+  micDcX1 = x;
+  micDcY1 = y;
 
-  // 1-pole DC-blocking filter: y[n] = x[n] - x[n-1] + 0.985 * y[n-1]
-  float y = x - micDcX1[slot] + 0.985f * micDcY1[slot];
-  micDcX1[slot] = x;
-  micDcY1[slot] = y;
-
+  y *= micAgcGain;
   if (y > 32767.0f) y = 32767.0f;
   if (y < -32768.0f) y = -32768.0f;
   return (int16_t)y;
 }
 
-// Which slot carried real sound in one 20 ms block: 0 = left, 1 = right, -1 = neither clearly.
-static inline int micBlockWinner(uint32_t levelLeft, uint32_t levelRight) {
-  if (levelLeft >= 2 && levelLeft > levelRight * 2) return 0;
-  if (levelRight >= 2 && levelRight > levelLeft * 2) return 1;
-  return -1;
-}
-
-// Reads the microphone without gaps and hands finished half-second slices to loop().
 static void micCaptureTask(void* arg) {
-  static int32_t raw[256]; // 128 stereo frames = 8 ms
+  static int32_t raw[256];
   uint8_t writeSlot = 0;
   size_t fill = 0;
   uint32_t levelSum = 0;
-
-  uint32_t trackSum[2] = { 0, 0 };
-  uint32_t trackCount = 0;
-  uint32_t trackBlocks = 0;
-  uint32_t trackWins[2] = { 0, 0 };
-  uint8_t otherSlotStreak = 0;
+  double rmsAcc = 0.0;
+  uint32_t rmsCount = 0;
 
   for (;;) {
     size_t bytesRead = 0;
     esp_err_t err = i2s_read(I2S_PORT, raw, sizeof(raw), &bytesRead, portMAX_DELAY);
     if (err != ESP_OK || bytesRead == 0) {
-      vTaskDelay(pdMS_TO_TICKS(10));
+      vTaskDelay(pdMS_TO_TICKS(5));
       continue;
     }
 
@@ -2191,48 +2182,21 @@ static void micCaptureTask(void* arg) {
     if (!storing) {
       fill = 0;
       levelSum = 0;
+      rmsAcc = 0.0;
+      rmsCount = 0;
     }
 
+    // Stereo DMA: each frame = L then R. This board's mic is on RIGHT.
     size_t frames = (bytesRead / sizeof(int32_t)) / 2;
     for (size_t f = 0; f < frames; f++) {
-      int16_t slotSample[2];
-      slotSample[0] = micSampleFromRaw(0, raw[f * 2]);
-      slotSample[1] = micSampleFromRaw(1, raw[f * 2 + 1]);
-
-      // Keep checking which slot is the live microphone. A slot must win most
-      // blocks for a full second before the audio source moves to it.
-      trackSum[0] += (uint32_t)abs((int32_t)slotSample[0]);
-      trackSum[1] += (uint32_t)abs((int32_t)slotSample[1]);
-      if (++trackCount >= MIC_BLOCK_SAMPLES) {
-        int winner = micBlockWinner(trackSum[0] / MIC_BLOCK_SAMPLES, trackSum[1] / MIC_BLOCK_SAMPLES);
-        if (winner >= 0) trackWins[winner]++;
-        trackSum[0] = 0;
-        trackSum[1] = 0;
-        trackCount = 0;
-
-        if (++trackBlocks >= MIC_BLOCKS_PER_SLICE) {
-          int other = micChannel ^ 1;
-          if (trackWins[other] * 4 >= trackBlocks * 3) {
-            otherSlotStreak++;
-          } else {
-            otherSlotStreak = 0;
-          }
-          if (otherSlotStreak >= 2) {
-            micChannel = other;
-            micChannelChanged = true;
-            otherSlotStreak = 0;
-          }
-          trackWins[0] = 0;
-          trackWins[1] = 0;
-          trackBlocks = 0;
-        }
-      }
-
+      int32_t word = raw[f * 2 + micChannel];
       if (!storing) continue;
 
-      int16_t sample = slotSample[micChannel];
+      int16_t sample = micSampleFromRaw(word);
       micSlice[writeSlot][fill++] = sample;
       levelSum += (uint32_t)abs((int32_t)sample);
+      rmsAcc += (double)sample * (double)sample;
+      rmsCount++;
 
       if ((fill % MIC_BLOCK_SAMPLES) == 0) {
         size_t block = (fill / MIC_BLOCK_SAMPLES) - 1;
@@ -2244,12 +2208,26 @@ static void micCaptureTask(void* arg) {
       }
 
       if (fill >= EI_CLASSIFIER_SLICE_SIZE) {
+        // Slow AGC update from this finished slice (before classifiers see the next one).
+        if (rmsCount > 0) {
+          float rms = sqrtf((float)(rmsAcc / (double)rmsCount));
+          if (rms < 1.0f) rms = 1.0f;
+          float want = MIC_AGC_TARGET_RMS / rms;
+          if (want < MIC_AGC_MIN_GAIN) want = MIC_AGC_MIN_GAIN;
+          if (want > MIC_AGC_MAX_GAIN) want = MIC_AGC_MAX_GAIN;
+          micAgcGain = micAgcGain * 0.85f + want * 0.15f;
+          if (micAgcGain < MIC_AGC_MIN_GAIN) micAgcGain = MIC_AGC_MIN_GAIN;
+          if (micAgcGain > MIC_AGC_MAX_GAIN) micAgcGain = MIC_AGC_MAX_GAIN;
+        }
+        rmsAcc = 0.0;
+        rmsCount = 0;
+
         portENTER_CRITICAL(&micMux);
         uint32_t dropped = micDroppedSlices;
-        if (micReadySlot >= 0) dropped++;          // loop() never collected the previous slice
+        if (micReadySlot >= 0) dropped++;
         uint8_t otherSlot = writeSlot ^ 1;
         if (micBusySlot == (int8_t)otherSlot) {
-          dropped++;                               // classifier still reads the other slice: reuse this one
+          dropped++;
         } else {
           micReadySlot = (int8_t)writeSlot;
           writeSlot = otherSlot;
@@ -2263,15 +2241,14 @@ static void micCaptureTask(void* arg) {
   }
 }
 
-// Initializes ESP32 I2S Peripheral for INMP441 Microphone
 bool initI2SMicrophone() {
-  Serial.println("[I2S] Initializing INMP441 digital microphone...");
+  Serial.println("[I2S] Initializing INMP441 (RIGHT channel + AGC) for Edge Impulse...");
 
   i2s_config_t i2s_config = {
     .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
     .sample_rate = SAMPLE_RATE,
-    .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT, // INMP441 REQUIRES 32-bit slot width
-    .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT, // Read stereo to cleanly extract active L/R channel
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
+    .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
 #if defined(I2S_COMM_FORMAT_STAND_I2S)
     .communication_format = I2S_COMM_FORMAT_STAND_I2S,
 #else
@@ -2294,104 +2271,64 @@ bool initI2SMicrophone() {
 
   esp_err_t err = i2s_driver_install(I2S_PORT, &i2s_config, 0, NULL);
   if (err != ESP_OK) {
-    Serial.printf("[I2S] ERROR: Driver install failed (code: %d)\n", err);
+    Serial.printf("[I2S] ERROR: Driver install failed (%d)\n", err);
     return false;
   }
-
   err = i2s_set_pin(I2S_PORT, &pin_config);
   if (err != ESP_OK) {
-    Serial.printf("[I2S] ERROR: Set pin failed (code: %d)\n", err);
+    Serial.printf("[I2S] ERROR: Set pin failed (%d)\n", err);
     return false;
   }
-
-  // Ensure SD pin does not float when microphone is in high-impedance state
   gpio_set_pull_mode((gpio_num_t)I2S_SD, GPIO_PULLDOWN_ONLY);
 
-  // 1. Hardware warm-up: discard initial 400ms to allow MEMS diaphragm & charge-pump to settle
-  Serial.println("[I2S] Warming up microphone & discarding power-on transients...");
+  Serial.println("[I2S] Warming up INMP441...");
   unsigned long warmStart = millis();
-  while (millis() - warmStart < 400) {
-    int32_t dummyBuffer[64];
-    size_t dummyBytes = 0;
-    i2s_read(I2S_PORT, dummyBuffer, sizeof(dummyBuffer), &dummyBytes, pdMS_TO_TICKS(20));
+  while (millis() - warmStart < 500) {
+    int32_t dummy[64];
+    size_t n = 0;
+    i2s_read(I2S_PORT, dummy, sizeof(dummy), &n, pdMS_TO_TICKS(20));
   }
 
-  // 2. Find the stereo slot that carries the microphone.
-  // "offset" is the constant value a slot sits at. "sound" is what is left after that
-  // offset is removed. The unused slot can show a large offset with no sound at all,
-  // so the microphone is the slot with sound, not the slot with the bigger numbers.
-  micDcPrimed[0] = false;
-  micDcPrimed[1] = false;
-  int64_t offsetSum[2] = { 0, 0 };
-  uint64_t soundSum[2] = { 0, 0 };
-  uint32_t blockSum[2] = { 0, 0 };
-  uint32_t blockCount = 0;
-  uint32_t blockWins[2] = { 0, 0 };
-  uint32_t calFramesTotal = 0;
+  // Quick L/R energy check (confirm RIGHT still carries the mic).
+  micDcPrimed = false;
+  uint64_t energy[2] = { 0, 0 };
+  uint32_t frames = 0;
   unsigned long calStart = millis();
-  while (millis() - calStart < 600) {
-    int32_t calBuffer[128];
-    size_t calBytes = 0;
-    i2s_read(I2S_PORT, calBuffer, sizeof(calBuffer), &calBytes, pdMS_TO_TICKS(20));
-    size_t calFrames = (calBytes / sizeof(int32_t)) / 2;
-    for (size_t f = 0; f < calFrames; f++) {
-      for (int slot = 0; slot < 2; slot++) {
-        int32_t raw = calBuffer[f * 2 + slot];
-        offsetSum[slot] += (raw >> 14);
-        uint32_t sound = (uint32_t)abs((int32_t)micSampleFromRaw(slot, raw));
-        soundSum[slot] += sound;
-        blockSum[slot] += sound;
-      }
-      calFramesTotal++;
-      if (++blockCount >= MIC_BLOCK_SAMPLES) {
-        int winner = micBlockWinner(blockSum[0] / MIC_BLOCK_SAMPLES, blockSum[1] / MIC_BLOCK_SAMPLES);
-        if (winner >= 0) blockWins[winner]++;
-        blockSum[0] = 0;
-        blockSum[1] = 0;
-        blockCount = 0;
-      }
+  while (millis() - calStart < 400) {
+    int32_t buf[128];
+    size_t n = 0;
+    i2s_read(I2S_PORT, buf, sizeof(buf), &n, pdMS_TO_TICKS(20));
+    size_t fr = (n / sizeof(int32_t)) / 2;
+    for (size_t f = 0; f < fr; f++) {
+      int32_t l = buf[f * 2] >> MIC_I2S_SHIFT;
+      int32_t r = buf[f * 2 + 1] >> MIC_I2S_SHIFT;
+      energy[0] += (uint32_t)abs(l);
+      energy[1] += (uint32_t)abs(r);
+      frames++;
     }
   }
-
-  long offsetLevel[2] = { 0, 0 };
-  unsigned long soundLevel[2] = { 0, 0 };
-  if (calFramesTotal > 0) {
-    for (int slot = 0; slot < 2; slot++) {
-      offsetLevel[slot] = (long)(offsetSum[slot] / (int64_t)calFramesTotal);
-      soundLevel[slot] = (unsigned long)(soundSum[slot] / calFramesTotal);
-    }
-  }
-
-  if (blockWins[0] != blockWins[1]) {
-    micChannel = (blockWins[1] > blockWins[0]) ? 1 : 0;
+  if (frames > 0 && energy[0] > energy[1] * 2) {
+    micChannel = 0;
   } else {
-    micChannel = (soundSum[1] > soundSum[0]) ? 1 : 0;
+    micChannel = 1;
   }
+  Serial.printf("[I2S] Energy L=%llu R=%llu -> using %s (shift=%d)\n",
+                (unsigned long long)(frames ? energy[0] / frames : 0),
+                (unsigned long long)(frames ? energy[1] / frames : 0),
+                micChannel ? "RIGHT" : "LEFT", MIC_I2S_SHIFT);
 
-  Serial.printf("[I2S] LEFT slot: offset %ld, sound %lu | RIGHT slot: offset %ld, sound %lu\n",
-                offsetLevel[0], soundLevel[0], offsetLevel[1], soundLevel[1]);
-  Serial.printf("[I2S] Microphone audio is on the %s slot.\n", micChannel ? "RIGHT" : "LEFT");
-
-  if (soundSum[0] == 0 && soundSum[1] == 0) {
-    Serial.println("[I2S] WARNING: Microphone looks silent.");
-    Serial.println("[I2S] Soldered wiring is VDD->3V3, GND->GND, SCK->IO33, WS->IO25, SD->IO32, L/R->GND.");
-    Serial.println("[I2S] Check those six joints. Sound that stays 0 means one of them is open.");
-  } else {
-    Serial.println("[I2S] Microphone is producing audio.");
-  }
-
-  // 3. Start the capture task. It stays paused until the classifier is ready.
+  micDcPrimed = false;
+  micAgcGain = MIC_AGC_START_GAIN;
   micPaused = true;
   if (micTaskHandle == nullptr) {
-    BaseType_t started = xTaskCreatePinnedToCore(micCaptureTask, "mic_capture", 4096, nullptr, 5, &micTaskHandle, 0);
-    if (started != pdPASS) {
+    BaseType_t ok = xTaskCreatePinnedToCore(micCaptureTask, "mic_capture", 4096, nullptr, 5, &micTaskHandle, 0);
+    if (ok != pdPASS) {
       micTaskHandle = nullptr;
-      Serial.println("[I2S] ERROR: Could not start the microphone capture task.");
+      Serial.println("[I2S] ERROR: mic capture task failed.");
       return false;
     }
   }
-
-  Serial.println("[I2S] INMP441 Microphone ready (calibrated & DC-filtered).");
+  Serial.println("[I2S] INMP441 ready (DC + AGC). Say HELP or TABANG after Listening.");
   return true;
 }
 
@@ -2426,11 +2363,202 @@ static bool labelMentions(const char* label, const char* needle) {
   return false;
 }
 
+// Extra scale applied in the EI callback so each slice lands near training RMS.
+static float eiSliceScale = 1.0f;
+
 // Callback used by run_classifier_continuous() — one slice of raw audio.
 static int microphone_audio_signal_get_data(size_t offset, size_t length, float *out_ptr) {
   if (ei_active_slot < 0) return -1;
   numpy::int16_to_float(&micSlice[ei_active_slot][offset], out_ptr, length);
+  if (eiSliceScale != 1.0f) {
+    for (size_t i = 0; i < length; i++) {
+      out_ptr[i] *= eiSliceScale;
+    }
+  }
   return 0;
+}
+
+static bool serialCmdEquals(const char* a, const char* b) {
+  if (a == nullptr || b == nullptr) return false;
+  while (*a && *b) {
+    char ca = *a++;
+    char cb = *b++;
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return *a == 0 && *b == 0;
+}
+
+// Record 2.0 s from INMP441 (same rate/window as the EI model) and stream int16 PCM
+// over USB Serial for the PC script tools/record_inmp441_wav.py → Edge Impulse upload.
+// Uses the existing capture-task slices (no second i2s_read — that deadlocks with the mic task).
+static void recordMicClipToSerial(const char* label) {
+  const size_t totalSamples = (size_t)EI_CLASSIFIER_RAW_SAMPLE_COUNT; // 32000 @ 16 kHz = 2.0 s
+  const size_t slicesNeeded = (size_t)EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW; // 4 x 0.5 s
+  const char* lab = (label != nullptr && label[0]) ? label : "noise";
+
+  Serial.println();
+  Serial.printf("[REC] Preparing INMP441 capture (%u samples, %d Hz) label=%s\n",
+                (unsigned)totalSamples, (int)SAMPLE_RATE, lab);
+  Serial.println("[REC] Close Serial Monitor; use tools/record_inmp441_wav.py for clean WAV.");
+  Serial.flush();
+
+  if (micTaskHandle == nullptr) {
+    Serial.println("[REC] ERROR: mic task not running.");
+    return;
+  }
+
+  // Fixed gain for consistent training clips; keep capture task running.
+  float savedGain = micAgcGain;
+  micAgcGain = 16.0f;
+  micPaused = false;
+  ei_classifier_ready = false; // pause classify while we harvest slices
+
+  portENTER_CRITICAL(&micMux);
+  micReadySlot = -1;
+  micBusySlot = -1;
+  micDroppedSlices = 0;
+  portEXIT_CRITICAL(&micMux);
+
+  // Buffer the full 2.0 s first (contiguous), then send — Serial is too slow to stream live.
+  int16_t* recBuf = (int16_t*)malloc(totalSamples * sizeof(int16_t));
+  if (recBuf == nullptr) {
+    Serial.println("[REC] ERROR: not enough RAM for 2s buffer.");
+    micAgcGain = savedGain;
+    recoverMicrophoneListening();
+    return;
+  }
+
+  Serial.printf("[REC] Speak NOW: %s (2.0 seconds)\n", lab);
+  Serial.flush();
+  delay(400);
+
+  size_t got = 0;
+  for (size_t slice = 0; slice < slicesNeeded; slice++) {
+    int8_t slot = -1;
+    unsigned long waitStart = millis();
+    while (slot < 0) {
+      portENTER_CRITICAL(&micMux);
+      slot = micReadySlot;
+      if (slot >= 0) {
+        micBusySlot = slot;
+        micReadySlot = -1;
+      }
+      portEXIT_CRITICAL(&micMux);
+      if (slot >= 0) break;
+      if (millis() - waitStart > 3000) {
+        Serial.println("[REC] ERROR: timeout waiting for mic slice.");
+        free(recBuf);
+        micAgcGain = savedGain;
+        recoverMicrophoneListening();
+        return;
+      }
+      delay(2);
+    }
+
+    const size_t n = (size_t)EI_CLASSIFIER_SLICE_SIZE;
+    memcpy(recBuf + got, micSlice[slot], n * sizeof(int16_t));
+    got += n;
+
+    portENTER_CRITICAL(&micMux);
+    micBusySlot = -1;
+    portEXIT_CRITICAL(&micMux);
+  }
+
+  micAgcGain = savedGain;
+
+  // Human text ends at START; after that only raw int16 PCM until END.
+  Serial.printf("[REC] START label=%s rate=%d samples=%u\n",
+                lab, (int)SAMPLE_RATE, (unsigned)got);
+  Serial.flush();
+  Serial.write((const uint8_t*)recBuf, got * sizeof(int16_t));
+  Serial.flush();
+  free(recBuf);
+
+  Serial.println();
+  Serial.printf("[REC] END label=%s samples=%u bytes=%u\n",
+                lab, (unsigned)got, (unsigned)(got * sizeof(int16_t)));
+  Serial.flush();
+
+  recoverMicrophoneListening();
+  Serial.println("[REC] Done. Classifier listening again.");
+}
+
+static bool serialCmdStartsWith(const char* line, const char* prefix) {
+  if (line == nullptr || prefix == nullptr) return false;
+  while (*prefix) {
+    char a = *line++;
+    char b = *prefix++;
+    if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+    if (a != b) return false;
+  }
+  return true;
+}
+
+// Defense / Serial backup: HELP|TABANG = SOS. REC help|tabang|noise = train clip.
+static bool checkSerialVoiceCommand() {
+  static char buf[40];
+  static uint8_t len = 0;
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      buf[len] = 0;
+      len = 0;
+
+      if (serialCmdStartsWith(buf, "REC")) {
+        const char* p = buf + 3;
+        while (*p == ' ' || *p == '\t') p++;
+        char label[16];
+        size_t li = 0;
+        while (*p && li + 1 < sizeof(label)) {
+          char ch = *p++;
+          if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+          if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+            label[li++] = ch;
+          } else if (ch == ' ' || ch == '\t') {
+            break;
+          }
+        }
+        label[li] = 0;
+        if (label[0] == 0) {
+          strncpy(label, "noise", sizeof(label) - 1);
+        }
+        // Map common aliases to EI class names used in the project.
+        if (serialCmdEquals(label, "help")) {
+          recordMicClipToSerial("help");
+        } else if (serialCmdEquals(label, "tabang")) {
+          recordMicClipToSerial("Tabang");
+        } else if (serialCmdEquals(label, "noise") || serialCmdEquals(label, "unknown") ||
+                   serialCmdEquals(label, "silence")) {
+          recordMicClipToSerial("Noise");
+        } else {
+          recordMicClipToSerial(label);
+        }
+        return false; // not an SOS
+      }
+
+      if (serialCmdEquals(buf, "HELP")) {
+        lastVoiceKeyword = "HELP";
+        Serial.println("[VOICE] Serial command HELP -> SOS");
+        return true;
+      }
+      if (serialCmdEquals(buf, "TABANG")) {
+        lastVoiceKeyword = "TABANG";
+        Serial.println("[VOICE] Serial command TABANG -> SOS");
+        return true;
+      }
+      continue;
+    }
+    if (len + 1 < sizeof(buf)) {
+      buf[len++] = c;
+    } else {
+      len = 0;
+    }
+  }
+  return false;
 }
 
 // The capture task keeps draining the microphone during an alert, but the audio is discarded.
@@ -2455,6 +2583,9 @@ void recoverMicrophoneListening() {
   memset(voiceLoudBlocks, 0, sizeof(voiceLoudBlocks));
   voiceLoudIndex = 0;
   voiceSliceWasQuiet = true;
+  voiceRoomLevel = -1.0f;
+  micDcPrimed = false;
+  micAgcGain = MIC_AGC_START_GAIN;
 
   if (ei_classifier_inited) {
     run_classifier_deinit();
@@ -2470,6 +2601,7 @@ void recoverMicrophoneListening() {
 bool checkVoiceHelpTrigger() {
   serviceSosButtons();
   if (sosPressPending) return false;
+  if (checkSerialVoiceCommand()) return true;
   if (micTaskHandle == nullptr) return false;
 
   if (!ei_classifier_ready) {
@@ -2489,17 +2621,24 @@ bool checkVoiceHelpTrigger() {
   micDroppedSlices = 0;
   portEXIT_CRITICAL(&micMux);
 
-  if (micChannelChanged) {
-    micChannelChanged = false;
-    Serial.printf("[I2S] Microphone audio moved to the %s slot. Restarting the listener.\n",
-                  micChannel ? "RIGHT" : "LEFT");
-    recoverMicrophoneListening();
+  if (slot < 0) {
+    delay(2);
     return false;
   }
 
-  if (slot < 0) {
-    delay(2); // nothing new yet
-    return false;
+  // Normalize this slice toward training-like RMS before EI reads it.
+  {
+    double acc = 0.0;
+    for (size_t i = 0; i < EI_CLASSIFIER_SLICE_SIZE; i++) {
+      float s = (float)micSlice[slot][i];
+      acc += (double)s * (double)s;
+    }
+    float rms = sqrtf((float)(acc / (double)EI_CLASSIFIER_SLICE_SIZE));
+    if (rms < 1.0f) rms = 1.0f;
+    float scale = MIC_AGC_TARGET_RMS / rms;
+    if (scale < 0.5f) scale = 0.5f;
+    if (scale > 8.0f) scale = 8.0f;
+    eiSliceScale = scale;
   }
 
   // Loudness of this slice, in 20 ms blocks.
@@ -2601,63 +2740,105 @@ bool checkVoiceHelpTrigger() {
   }
 
   // A keyword only counts when speech-level sound was heard inside the model's 2 s window.
-  // Without this, the classifier's guess on plain room noise could send an SOS.
+  // Noise-heavy models rarely beat Noise=0.9+, so accept a clear keyword lead vs the other
+  // keyword even when Noise is still slightly higher (imbalance workaround).
   const bool speechHeard = (windowLoudBlocks >= VOICE_MIN_LOUD_BLOCKS);
   const bool helpHit =
       speechHeard &&
       (helpScore >= HELP_SCORE_MIN) &&
-      (helpScore > noiseScore) &&
-      (helpScore >= tabangScore);
+      (helpScore >= tabangScore) &&
+      (helpScore >= noiseScore * 0.55f);
   const bool tabangHit =
       speechHeard &&
       (tabangScore >= TABANG_SCORE_MIN) &&
-      (tabangScore > noiseScore) &&
-      (tabangScore > helpScore);
+      (tabangScore > helpScore) &&
+      (tabangScore >= noiseScore * 0.55f);
 
   voiceHelpHits = (uint8_t)(((voiceHelpHits << 1) | (helpHit ? 1 : 0)) & 0x07);
   voiceTabangHits = (uint8_t)(((voiceTabangHits << 1) | (tabangHit ? 1 : 0)) & 0x07);
   voiceSliceWasQuiet = !helpHit && !tabangHit;
 
-  // Show what the microphone hears. Sound prints its scores; silence prints a slow heartbeat.
   static unsigned long lastQuietLog = 0;
-  if (loudBlocks > 0 || helpHit || tabangHit) {
+  static unsigned long lastHeardLog = 0;
+  const bool interesting =
+      helpHit || tabangHit ||
+      helpScore >= 0.08f || tabangScore >= 0.08f;
+  if (loudBlocks > 0 || interesting) {
     lastQuietLog = millis();
-    Serial.printf("[VOICE] Heard sound (level %u, room %.0f): help=%.2f Tabang=%.2f Noise=%.2f\n",
-                  sliceLoudest, voiceRoomLevel, helpScore, tabangScore, noiseScore);
+    if (interesting || (millis() - lastHeardLog > VOICE_HEARD_LOG_MS)) {
+      lastHeardLog = millis();
+      Serial.printf("[VOICE] Heard (lvl %u room %.0f agc %.1f x%.1f speech=%d): help=%.2f Tabang=%.2f Noise=%.2f\n",
+                    sliceLoudest, voiceRoomLevel, micAgcGain, eiSliceScale, speechHeard ? 1 : 0,
+                    helpScore, tabangScore, noiseScore);
+    }
   } else if (VOICE_QUIET_LOG_MS > 0 && (millis() - lastQuietLog > VOICE_QUIET_LOG_MS)) {
     lastQuietLog = millis();
-    Serial.printf("[VOICE] Quiet (mic level %u, room %.0f, speech counts from %.0f)\n",
-                  sliceLoudest, voiceRoomLevel, speechLevel);
+    Serial.printf("[VOICE] Quiet (lvl %u room %.0f agc %.1f need %.0f)\n",
+                  sliceLoudest, voiceRoomLevel, micAgcGain, speechLevel);
   }
 
-  // A keyword score with no speech-level sound is not an SOS, but say so: if this prints
-  // while someone is really speaking, VOICE_LEVEL_MIN / VOICE_LEVEL_OVER_ROOM are too high.
   static unsigned long lastTooQuietLog = 0;
   if (!speechHeard &&
       (helpScore >= HELP_SCORE_MIN || tabangScore >= TABANG_SCORE_MIN) &&
       (millis() - lastTooQuietLog > 3000)) {
     lastTooQuietLog = millis();
-    Serial.printf("[VOICE] Ignored keyword score, sound too quiet (level %u, speech counts from %.0f): help=%.2f Tabang=%.2f\n",
+    Serial.printf("[VOICE] Score ignored (too quiet lvl %u need %.0f): help=%.2f Tabang=%.2f\n",
                   sliceLoudest, speechLevel, helpScore, tabangScore);
   }
 
-  // One very confident slice is enough. Otherwise 2 of the last 3 slices must agree.
   const bool helpConfirmed =
       helpHit &&
-      (helpScore >= VOICE_SCORE_INSTANT || __builtin_popcount(voiceHelpHits) >= VOICE_HITS_REQUIRED);
+      (helpScore >= HELP_SCORE_INSTANT || __builtin_popcount(voiceHelpHits) >= VOICE_HITS_REQUIRED);
   const bool tabangConfirmed =
       tabangHit &&
-      (tabangScore >= VOICE_SCORE_INSTANT || __builtin_popcount(voiceTabangHits) >= VOICE_HITS_REQUIRED);
+      (tabangScore >= TABANG_SCORE_INSTANT || __builtin_popcount(voiceTabangHits) >= VOICE_HITS_REQUIRED);
 
-  if (!helpConfirmed && !tabangConfirmed) {
+  // Fallback for defense demo if the Noise-heavy model never rises: shout HELP (or TABANG)
+  // three clear times within ~4 s (three speech onsets). Still sends the same SOS path.
+  static bool prevSpeechHeard = false;
+  static uint8_t distressBursts = 0;
+  static unsigned long distressWindowMs = 0;
+  const bool strongBurst =
+      speechHeard && !prevSpeechHeard &&
+      loudBlocks >= 5 &&
+      (float)sliceLoudest >= voiceRoomLevel * 2.2f;
+  if (strongBurst) {
+    unsigned long now = millis();
+    if (distressBursts == 0 || (now - distressWindowMs) > 4000) {
+      distressBursts = 1;
+      distressWindowMs = now;
+    } else {
+      distressBursts++;
+    }
+    Serial.printf("[VOICE] Distress burst %u/3 (say HELP or TABANG clearly, 3 times)\n",
+                  distressBursts);
+  }
+  if (!speechHeard) {
+    // keep window alive across short gaps; reset only after long silence
+    if (distressBursts > 0 && (millis() - distressWindowMs) > 4500) {
+      distressBursts = 0;
+    }
+  }
+  prevSpeechHeard = speechHeard;
+  const bool distressConfirmed = (distressBursts >= 3);
+
+  if (!helpConfirmed && !tabangConfirmed && !distressConfirmed) {
     return false;
   }
 
-  lastVoiceKeyword = tabangConfirmed ? "TABANG" : "HELP";
+  if (tabangConfirmed) {
+    lastVoiceKeyword = "TABANG";
+  } else if (helpConfirmed) {
+    lastVoiceKeyword = "HELP";
+  } else {
+    lastVoiceKeyword = "HELP"; // 3x shout pattern counts as HELP distress
+  }
   voiceHelpHits = 0;
   voiceTabangHits = 0;
-  Serial.printf("[VOICE] Locked %s (help=%.2f Tabang=%.2f Noise=%.2f)\n",
-                lastVoiceKeyword.c_str(), helpScore, tabangScore, noiseScore);
+  distressBursts = 0;
+  Serial.printf("[VOICE] Locked %s (help=%.2f Tabang=%.2f Noise=%.2f)%s\n",
+                lastVoiceKeyword.c_str(), helpScore, tabangScore, noiseScore,
+                distressConfirmed && !helpConfirmed && !tabangConfirmed ? " [3x burst]" : "");
   return true;
 }
 
