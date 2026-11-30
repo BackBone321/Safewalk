@@ -4,6 +4,10 @@
  *
  * Voice path (INMP441 @ 16 kHz): continuous EI keyword spotting.
  * On detect -> same research alert path: GPS/LBS + SMS guardians + Firestore.
+ *
+ * IMPORTANT: INMP441 I2S reuses modem DTR (GPIO25) and RI (GPIO33). Before any
+ * AT/HTTP/SMS work the I2S clocks must be stopped and DTR driven LOW again,
+ * or the A7670 returns blank responses to every AT command.
  */
 
 // MUST be before the Edge Impulse header (include-once) — frees MFCC RAM on ESP32.
@@ -50,6 +54,12 @@ const char FIREBASE_API_KEY[] = "AIzaSyDaNNEfa8wqUZbfcsvhThuFo6MDDyTql5k"; // An
 const char DEVICE_ID[] = "safewalk_device_001";
 const char DEVICE_NAME[] = "LilyGo Tracker 001";
 
+// Hard fallbacks if Firestore is offline during SOS (PH mobiles).
+// Prefers live Firestore values when available.
+const char FALLBACK_PARENT_PHONE[] = "09568165326";
+const char FALLBACK_GUARDIAN_PHONES_CSV[] =
+    "09568165326,+639463872456,+639647422605";
+
 // Dynamic variables populated at runtime from SIM (AT+CNUM) and Firestore
 String devicePhoneNumber = "";
 String dynamicParentPhone = "";
@@ -76,6 +86,7 @@ double globalCurrentLat = 0.0;
 double globalCurrentLon = 0.0;
 bool globalHasGPSFix = false;
 unsigned long globalLastFixTime = 0;
+String globalLocationSource = "device_gps"; // device_gps | device_lbs | last_known
 String gpsNmeaLineBuffer = "";
 
 // TinyGSM instance (used for GPRS connection only)
@@ -84,43 +95,69 @@ TinyGsm modem(modemSerial);
 // SOS buttons. serviceSosButtons() latches one press; loop() sends the alert.
 static bool sosPressPending = false;
 
-// Duplicate-alert prevention: cooldown starts AFTER the alert finishes, then quiet audio is required.
+// Duplicate-alert prevention: after a voice SOS, stay locked out until
+// (1) a long cooldown finishes AND (2) many quiet slices in a row.
+// Then a short grace period ignores leftover classifier energy so it cannot
+// auto-send again without a fresh spoken HELP/TABANG.
 unsigned long lastVoiceTriggerTime = 0;
-const unsigned long VOICE_COOLDOWN_MS = 30000;
+unsigned long voiceRearmGraceUntilMs = 0;
+uint16_t voiceQuietStreak = 0;
+// Demo-friendly lockout: long enough to stop double-fire, short enough to retest.
+const unsigned long VOICE_COOLDOWN_MS = 15000;       // 15 s after SOS finishes
+const uint16_t VOICE_REARM_QUIET_SLICES = 2;         // ~1 s without keyword hit
+const unsigned long VOICE_POST_REARM_GRACE_MS = 2000; // ignore leftover locks after re-arm
+const unsigned long VOICE_REARM_FORCE_MS = 25000;    // always re-arm by 25 s even if room is noisy
 bool voiceDetectorArmed = true;
 bool voiceKeywordCurrentlyActive = false;
 bool voiceSliceWasQuiet = true;               // Last classified slice was silence / Noise
-String lastVoiceKeyword = "TABANG";
-String lastSmsSubmissionStatus = "none";      // "submitted" | "failed" | "none" (modem accept, not delivery)
+String lastVoiceKeyword = "HELP";
+String lastSmsSubmissionStatus = "none";      // none|failed|submitted|submitted_unconfirmed|delivered|delivery_failed
+enum SmsOutcome : uint8_t {
+  SMS_OUTCOME_FAIL = 0,
+  SMS_OUTCOME_SUBMITTED = 1,            // +CMGS OK, no delivery report yet
+  SMS_OUTCOME_DELIVERED = 2,            // +CDS status 0
+  SMS_OUTCOME_DELIVERY_FAILED = 3       // +CDS non-zero / permanent fail
+};
+static SmsOutcome lastSmsOutcome = SMS_OUTCOME_FAIL;
+// PH carriers often never return +CDS. Keep this short so SOS reaches all guardians fast.
+const unsigned long SMS_DELIVERY_REPORT_WAIT_MS = 2500;
 
 // Edge Impulse continuous keyword spotting (slice API).
-// Model window = 2.0s @ 16 kHz. Labels: "Noise", "Tabang", "help" (library v1.0.12).
-// Model is Noise-heavy (few Help/Tabang training clips). Use reachable thresholds.
-const float HELP_SCORE_MIN = 0.35f;
-const float TABANG_SCORE_MIN = 0.30f;
-const float HELP_SCORE_INSTANT = 0.55f;
-const float TABANG_SCORE_INSTANT = 0.50f;
-const uint8_t VOICE_HITS_REQUIRED = 2;
-// After AGC, speech is detected by loudness vs room (mean abs of 20 ms blocks).
-const float VOICE_LEVEL_MIN = 60.0f;
-const float VOICE_LEVEL_OVER_ROOM = 1.45f;
-const uint8_t VOICE_MIN_LOUD_BLOCKS = 2;
-const unsigned long VOICE_QUIET_LOG_MS = 10000;
-const unsigned long VOICE_HEARD_LOG_MS = 2500; // stop spamming identical Heard lines
-// INMP441 on this board puts data on the RIGHT I2S slot (LEFT is silent).
+// Model labels still include Tabang, but SOS is HELP-ONLY for accuracy.
+// Strict gates: HELP must be top class, clearly beat Noise/Tabang, and preferably
+// confirm across 2 slices so random words do not trigger.
+const float HELP_SCORE_MIN = 0.72f;       // reject weak / partial matches
+const float HELP_SCORE_INSTANT = 0.88f;   // very clear single-slice HELP only
+const float VOICE_KEYWORD_MARGIN = 0.18f; // HELP must beat Noise by a clear margin
+const float VOICE_LABEL_MARGIN = 0.12f;   // HELP must beat Tabang clearly
+const float VOICE_NOISE_MAX = 0.28f;      // mid-confidence: Noise must stay low
+const uint8_t VOICE_HITS_REQUIRED = 2;   // mid-confidence: 2 hits in last 3 slices
+const bool VOICE_ACCEPT_TABANG = false;  // TABANG never triggers SOS
+const float VOICE_NOISE_FLOOR_MIN = 400.0f;
+const float VOICE_NOISE_FLOOR_MAX = 3000.0f; // prevent stuck-high floor blocking speech
+const float VOICE_SPEECH_OVER_FLOOR = 1.12f;
+const float VOICE_SPEECH_THRESHOLD_MIN = 800.0f;
+const float VOICE_SPEECH_THRESHOLD_MAX = 3800.0f;
+const float VOICE_SOFT_OVER_FLOOR = 1.03f;
+const float VOICE_MID_PEAK_OVER_MEAN = 1.12f;
+const float VOICE_MID_SNR_MIN = 1.10f;
+const uint8_t VOICE_NOISE_CAL_SLICES = 8;
+const unsigned long VOICE_QUIET_LOG_MS = 0;   // 0 = never spam Quiet lines
+const unsigned long VOICE_HEARD_LOG_MS = 1200;
+const unsigned long VOICE_DIAG_LOG_MS = 800;
 #define MIC_I2S_RIGHT_CHANNEL 1
-// INMP441 = 24-bit left-justified in a 32-bit I2S word → keep top 16 bits (>> 16).
-// (>> 11 was over-amplifying and making the EI model stick on Noise=1.00.)
-#define MIC_I2S_SHIFT 16
-// Soft AGC: match typical Edge Impulse training levels; may attenuate as well as boost.
-const float MIC_AGC_TARGET_RMS = 4000.0f;
-const float MIC_AGC_MIN_GAIN = 0.35f;
-const float MIC_AGC_MAX_GAIN = 48.0f;
-const float MIC_AGC_START_GAIN = 24.0f;
+// INMP441 = 24-bit left-justified in 32-bit slot. Slightly hotter for EI.
+#define MIC_I2S_SHIFT 11
+const float MIC_AGC_TARGET_RMS = 4500.0f;
+const float MIC_AGC_MIN_GAIN = 1.0f;
+const float MIC_AGC_MAX_GAIN = 8.0f;
+const float MIC_AGC_START_GAIN = 3.5f;
+const float MIC_SLICE_SCALE_MAX = 2.0f;
+static bool micDiagEnabled = false;     // Serial: MICDIAG on|off
 
 // Boot grace period: prevents any false triggers during startup while hardware/network stabilizes
 unsigned long systemBootReadyTime = 0;
-const unsigned long BOOT_GRACE_PERIOD_MS = 5000; // 5-second grace period after boot
+const unsigned long BOOT_GRACE_PERIOD_MS = 12000; // ignore voice locks during boot/network settle
 
 // Function Prototypes
 void initializeA7670();
@@ -139,16 +176,27 @@ bool triggerFirebaseAlert(double lat, double lon, const String& triggerType = "s
 bool setupSMS();
 void logSmsDiagnostics();
 bool sendSMSAlert(double lat, double lon, const String& triggerType = "sos");
-bool sendSMSViaModem(const String& recipient, const String& message, int smsServiceDomain);
-bool sendSMSViaModemWithFallbacks(const String& recipientIntl, const String& message);
+SmsOutcome sendSMSViaModem(const String& recipient, const String& message, int smsServiceDomain, bool primed = false);
+bool sendSMSViaModemWithFallbacks(const String& recipientIntl, const String& message, bool primed = false);
 String formatPhoneNumberForSMS(const String& inputRaw);
 String formatPhoneNumberLocalPH(const String& intlOrLocal);
+String maskPhoneForLog(const String& phone);
+bool isValidPhMobileIntl(const String& intl);
+int collectConfiguredSmsRecipients(String* outRecipients, int maxRecipients);
+bool runManualSmsTest(int recipientIndex);
+SmsOutcome waitForSmsDeliveryReport(int expectedMr);
 void abortPendingSmsPrompt();
 void checkIncomingModemData();
 void handleIncomingSMS(int smsIndex);
 void flushModemBuffer();
 bool fetchDeviceConfig();
 bool autoRegisterDeviceInFirestore();
+bool ensureAppNetwork();
+bool ensureModemResponsive(const char* reason);
+bool ensureSimReadyForSms();
+void ensureGnssPoweredForSos();
+void claimModemBusFromI2S(const char* reason);
+void releaseModemBusToI2S();
 String parseJsonStringField(const String& json, const String& fieldName);
 double parseJsonDoubleField(const String& json, const String& fieldName);
 String getNetworkTimeRFC3339();
@@ -161,6 +209,13 @@ bool checkVoiceHelpTrigger();
 void serviceSosButtons();
 void triggerEmergencyAlertProcess(const String& triggerSource);
 
+// I2S <-> modem pin arbitration (GPIO25 DTR / GPIO33 RI shared with mic).
+static volatile bool modemOwnsSharedPins = false;
+static bool i2sDriverInstalled = false;
+static SemaphoreHandle_t modemAtMutex = nullptr;
+static volatile bool micPaused = true;
+static bool ei_classifier_ready = false;
+
 void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(1000);
@@ -172,6 +227,10 @@ void setup() {
   // GPIO 0 (BOOT) is not an alert button. On this board it sits low beside the modem
   // and was sending a new alert on every twitch.
   pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  if (modemAtMutex == nullptr) {
+    modemAtMutex = xSemaphoreCreateMutex();
+  }
 
   // Initialize hardware serial for modem
   modemSerial.begin(MODEM_BAUD, SERIAL_8N1, BOARD_RXD, BOARD_TXD);
@@ -188,14 +247,30 @@ void setup() {
   // Initialize Cellular SMS Subsystem (Text mode, GSM charset, SMS parameters)
   setupSMS();
 
+  // Warm LBS cache at boot so the first SOS can SMS location immediately.
+  {
+    double bootLat = 0.0, bootLon = 0.0;
+    Serial.println("[GPS] Warming emergency location cache (LBS)...");
+    if (queryA7670CellularLBS(bootLat, bootLon)) {
+      globalCurrentLat = bootLat;
+      globalCurrentLon = bootLon;
+      globalLastFixTime = millis();
+      globalHasGPSFix = false;
+      globalLocationSource = "device_lbs";
+      Serial.printf("[GPS] Boot location ready: %.5f, %.5f\n", bootLat, bootLon);
+    } else {
+      Serial.println("[GPS] Boot LBS unavailable — SOS will query live if needed.");
+    }
+  }
+
   // Initialize INMP441 I2S Microphone + Edge Impulse continuous classifier
   initI2SMicrophone();
   recoverMicrophoneListening();
 
   systemBootReadyTime = millis();
-  Serial.println("System Ready. Button SOS + voice HELP/TABANG active.");
-  Serial.println("[VOICE] Say HELP or TABANG clearly (or 3 times if model is unsure).");
-  Serial.println("[VOICE] Serial: HELP / TABANG = SOS | REC help|tabang|noise = train clip");
+  Serial.println("System Ready. Button SOS + voice HELP active.");
+  Serial.println("[VOICE] Mic SOS is HELP-only (TABANG disabled). Speak HELP clearly.");
+  Serial.println("[VOICE] Serial: REC help|tabang|noise | TESTSMS | MICDIAG on|off");
   Serial.printf("[VOICE] Model %s v%d @ %d Hz | labels:",
                 EI_CLASSIFIER_PROJECT_NAME,
                 EI_CLASSIFIER_PROJECT_DEPLOY_VERSION,
@@ -264,26 +339,48 @@ void loop() {
   bool voiceTriggerDetected = checkVoiceHelpTrigger();
   if (voiceTriggerDetected) {
     voiceKeywordCurrentlyActive = true;
-    // voiceDetectorArmed already covers the cooldown: it is cleared when an SOS is sent
-    // and set again only after the cooldown and quiet audio.
-    if (voiceDetectorArmed) {
+    voiceQuietStreak = 0;
+    if (voiceDetectorArmed && millis() >= voiceRearmGraceUntilMs) {
       voiceDetectorArmed = false;
       lastVoiceTriggerTime = millis();
+      voiceRearmGraceUntilMs = 0;
       Serial.printf("[VOICE] DETECTED: %s\n", lastVoiceKeyword.c_str());
       triggerEmergencyAlertProcess("voice_help");
+    } else if (!voiceDetectorArmed) {
+      static unsigned long lastCooldownLog = 0;
+      if (millis() - lastCooldownLog > 5000) {
+        lastCooldownLog = millis();
+        Serial.println("[VOICE] Voice detector is in cooldown.");
+      }
     } else {
-      Serial.println("[VOICE] Keyword heard during the cooldown after the last SOS. No new SOS sent.");
+      static unsigned long lastGraceLog = 0;
+      if (millis() - lastGraceLog > 2000) {
+        lastGraceLog = millis();
+        Serial.println("[VOICE] Re-arm grace active — ignoring leftover model energy.");
+      }
     }
   } else {
     if (voiceKeywordCurrentlyActive) {
       voiceKeywordCurrentlyActive = false;
     }
-    if (!voiceDetectorArmed &&
-        !voiceKeywordCurrentlyActive &&
-        voiceSliceWasQuiet &&
-        (millis() - lastVoiceTriggerTime > VOICE_COOLDOWN_MS)) {
-      voiceDetectorArmed = true;
-      Serial.println("[VOICE] Re-armed. Say HELP or TABANG.");
+    // Re-arm after cooldown + brief no-keyword streak, or force after VOICE_REARM_FORCE_MS.
+    if (!voiceDetectorArmed && !voiceKeywordCurrentlyActive) {
+      const unsigned long sinceSos = millis() - lastVoiceTriggerTime;
+      const bool coolDone = sinceSos > VOICE_COOLDOWN_MS;
+      const bool quietDone = voiceQuietStreak >= VOICE_REARM_QUIET_SLICES;
+      const bool forceArm = sinceSos > VOICE_REARM_FORCE_MS;
+      if (coolDone && (quietDone || forceArm)) {
+        voiceDetectorArmed = true;
+        voiceQuietStreak = 0;
+        // Full mic/classifier reset clears hit history so old HELP energy cannot
+        // immediately fire another SOS after re-arm.
+        recoverMicrophoneListening();
+        voiceRearmGraceUntilMs = millis() + VOICE_POST_REARM_GRACE_MS;
+        Serial.println(forceArm && !quietDone
+                           ? "[VOICE] Re-armed (forced after timeout)."
+                           : "[VOICE] Re-armed after cooldown + quiet.");
+        Serial.println("[VOICE] Say a fresh HELP (grace ignores old audio).");
+      }
     }
   }
 
@@ -297,19 +394,24 @@ void loop() {
   // 3. Process continuous GPS serial stream to maintain exact real-time coordinates
   processGPSStream();
 
-  // 4. Periodic background telemetry: every 60s, query onboard GNSS and sync exact coordinates to Firestore
+  // 4. Periodic background telemetry (180s). Prefer NMEA; one modem GNSS probe max.
+  //    Do not hammer AT+CGNSSINFO while the mic/I2S path is active.
   static unsigned long lastLocationSyncTime = 0;
-  if (millis() - lastLocationSyncTime > 60000) {
+  if (millis() - lastLocationSyncTime > 180000) {
     lastLocationSyncTime = millis();
     double currentLat = 0.0;
     double currentLon = 0.0;
-    if (queryA7670InternalGNSS(currentLat, currentLon) ||
-        queryA7670CGPSINFO(currentLat, currentLon) ||
-        (globalHasGPSFix && (millis() - globalLastFixTime < 120000))) {
-      if (currentLat == 0.0) {
-        currentLat = globalCurrentLat;
-        currentLon = globalCurrentLon;
-      }
+    bool got = false;
+    if (globalHasGPSFix && (millis() - globalLastFixTime < 180000)) {
+      currentLat = globalCurrentLat;
+      currentLon = globalCurrentLon;
+      got = true;
+    } else if (!modemOwnsSharedPins && i2sDriverInstalled) {
+      // Single probe only — failures are silent inside the query helpers.
+      got = queryA7670InternalGNSS(currentLat, currentLon);
+      if (!got) got = queryA7670CGPSINFO(currentLat, currentLon);
+    }
+    if (got && currentLat != 0.0 && currentLon != 0.0) {
       syncDeviceCoordinatesToFirestore(currentLat, currentLon);
     }
   }
@@ -331,12 +433,167 @@ void loop() {
 // Call this between operations to prevent cross-command response contamination.
 void flushModemBuffer() {
   unsigned long t = millis();
-  while (millis() - t < 500) {
+  while (millis() - t < 200) {
     while (modemSerial.available()) {
       modemSerial.read();
     }
-    delay(50);
+    delay(20);
   }
+}
+
+// Stop I2S clocks on shared DTR/RI pins and wake the A7670 for exclusive AT use.
+void claimModemBusFromI2S(const char* reason) {
+  Serial.printf("[MODEM] Claiming UART/pins for modem (%s)\n",
+                reason != nullptr ? reason : "alert");
+
+  micPaused = true;
+  ei_classifier_ready = false;
+  modemOwnsSharedPins = true;
+  delay(30); // let mic task observe the flag before driver uninstall
+
+  if (i2sDriverInstalled) {
+    esp_err_t err = i2s_driver_uninstall(I2S_PORT);
+    i2sDriverInstalled = false;
+    Serial.printf("[MODEM] I2S stopped for modem access (err=%d)\n", (int)err);
+  }
+
+  gpio_reset_pin((gpio_num_t)BOARD_PIN_DTR);
+  pinMode(BOARD_PIN_DTR, OUTPUT);
+  digitalWrite(BOARD_PIN_DTR, LOW); // keep modem awake
+
+  gpio_reset_pin((gpio_num_t)BOARD_PIN_RI);
+  pinMode(BOARD_PIN_RI, INPUT);
+
+  delay(250);
+  flushModemBuffer();
+  ensureModemResponsive("after reclaiming DTR/RI from I2S");
+}
+
+void releaseModemBusToI2S() {
+  modemOwnsSharedPins = false;
+}
+
+bool ensureModemResponsive(const char* reason) {
+  String response;
+  for (int i = 0; i < 10; i++) {
+    if (sendATCommand("AT", response, 1000)) {
+      Serial.printf("[MODEM] AT OK (%s) attempt=%d resp=%s\n",
+                    reason != nullptr ? reason : "ping", i + 1, response.c_str());
+      sendATCommand("ATE0", response, 1000);
+      return true;
+    }
+    Serial.printf("[MODEM] AT timeout/empty (%s) attempt=%d\n",
+                  reason != nullptr ? reason : "ping", i + 1);
+    // Brief DTR wake pulse then hold LOW
+    digitalWrite(BOARD_PIN_DTR, HIGH);
+    delay(40);
+    digitalWrite(BOARD_PIN_DTR, LOW);
+    delay(200);
+  }
+  Serial.printf("[MODEM] ERROR: modem still unresponsive (%s)\n",
+                reason != nullptr ? reason : "ping");
+  return false;
+}
+
+// Emergency path: wait/recover until SIM is READY (SMS needs this).
+bool ensureSimReadyForSms() {
+  String response;
+  for (int i = 0; i < 12; i++) {
+    if (!sendATCommand("AT+CPIN?", response, 1500)) {
+      delay(400);
+      continue;
+    }
+    if (response.indexOf("READY") != -1) {
+      Serial.println("[SMS] SIM READY for emergency SMS.");
+      return true;
+    }
+    Serial.printf("[SMS] SIM not ready yet (%s) — retry %d/12\n", response.c_str(), i + 1);
+    if (i == 4) {
+      // Soft radio bounce often clears transient "SIM failure" after I2S/modem bus reclaim.
+      Serial.println("[SMS] Soft radio recover AT+CFUN=1,1 ...");
+      sendATCommand("AT+CFUN=0", response, 3000);
+      delay(1500);
+      sendATCommand("AT+CFUN=1", response, 8000);
+      delay(2000);
+    }
+    delay(800);
+  }
+  Serial.println("[SMS] WARNING: SIM still not READY — SMS may fail. Reseat SIM / check load.");
+  return false;
+}
+
+// Wake GNSS quickly before SOS location query.
+void ensureGnssPoweredForSos() {
+  String response;
+  sendATCommand("AT+CGNSSPWR=1", response, 2500);
+  sendATCommand("AT+CGPS=1", response, 1500);
+}
+
+bool ensureAppNetwork() {
+  String response;
+  if (!ensureModemResponsive("before packet data")) {
+    return false;
+  }
+
+  sendATCommand("AT+CPIN?", response, 2000);
+  Serial.printf("[MODEM] Command: AT+CPIN?\n[MODEM] Response: %s\n",
+                response.length() ? response.c_str() : "<empty/timeout>");
+  if (response.indexOf("READY") == -1) {
+    Serial.println("[MODEM] SIM not READY — skipping HTTP/data.");
+    return false;
+  }
+
+  bool registered = false;
+  sendATCommand("AT+CREG?", response, 2000);
+  Serial.printf("[MODEM] Command: AT+CREG?\n[MODEM] Response: %s\n",
+                response.length() ? response.c_str() : "<empty/timeout>");
+  if (response.indexOf(",1") != -1 || response.indexOf(",5") != -1) registered = true;
+  sendATCommand("AT+CEREG?", response, 2000);
+  Serial.printf("[MODEM] Command: AT+CEREG?\n[MODEM] Response: %s\n",
+                response.length() ? response.c_str() : "<empty/timeout>");
+  if (response.indexOf(",1") != -1 || response.indexOf(",5") != -1) registered = true;
+  sendATCommand("AT+CGREG?", response, 2000);
+  if (response.indexOf(",1") != -1 || response.indexOf(",5") != -1) registered = true;
+  if (!registered) {
+    Serial.println("[MODEM] Not registered on cellular network — skipping HTTP/data.");
+    return false;
+  }
+
+  // Already active?
+  sendATCommand("AT+CNACT?", response, 2000);
+  if (response.indexOf(",1") != -1 || response.indexOf("\"") != -1) {
+    // Active context often shows +CNACT: 1,1,"x.x.x.x"
+    if (response.indexOf("0.0.0.0") == -1 && response.indexOf(",1") != -1) {
+      Serial.println("[NETWORK] App network already active (CNACT).");
+      return true;
+    }
+  }
+  sendATCommand("AT+NETOPEN?", response, 2000);
+  if (response.indexOf("+NETOPEN: 1") != -1 || response.indexOf(",1") != -1) {
+    Serial.println("[NETWORK] App network already active (NETOPEN).");
+    return true;
+  }
+
+  String setAPNCommand = "AT+CGDCONT=1,\"IP\",\"" + activeAPN + "\"";
+  sendATCommand(setAPNCommand, response, 3000);
+
+  sendATCommand("AT+CNACT=1,1", response, 8000);
+  Serial.printf("[MODEM] Command: AT+CNACT=1,1\n[MODEM] Response: %s\n",
+                response.length() ? response.c_str() : "<empty/timeout>");
+  if (response.indexOf("OK") != -1 || response.indexOf("ACTIVE") != -1) {
+    return true;
+  }
+
+  sendATCommand("AT+NETOPEN", response, 8000);
+  Serial.printf("[MODEM] Command: AT+NETOPEN\n[MODEM] Response: %s\n",
+                response.length() ? response.c_str() : "<empty/timeout>");
+  if (response.indexOf("OK") != -1 || response.indexOf("already") != -1 ||
+      response.indexOf("Already") != -1) {
+    return true;
+  }
+
+  Serial.println("[NETWORK] Failed to activate packet data for HTTP.");
+  return false;
 }
 
 // Initialise board power rails and boot up module
@@ -469,30 +726,72 @@ void initializeA7670() {
   Serial.println("------------------------");
 }
 
-// Helper to send AT command and capture response
+// Helper to send AT command and capture response (single-flight via mutex).
 bool sendATCommand(const String& cmd, String& response, unsigned long timeout) {
+  if (modemAtMutex != nullptr) {
+    xSemaphoreTake(modemAtMutex, portMAX_DELAY);
+  }
+
   response = "";
-  // Clear read buffer
   while (modemSerial.available()) {
     modemSerial.read();
   }
 
-  // Write command
   modemSerial.println(cmd);
-  
+  modemSerial.flush();
+
   unsigned long start = millis();
+  bool sawTerminal = false;
   while (millis() - start < timeout) {
     while (modemSerial.available()) {
       char c = modemSerial.read();
       response += c;
     }
-    // Check if the response contains "OK\r\n" or "ERROR\r\n" or "+CME ERROR"
-    if (response.indexOf("OK\r\n") != -1 || response.indexOf("ERROR\r\n") != -1) {
+    // Accept common A7670 terminators (with or without CR).
+    if (response.indexOf("OK") != -1 ||
+        response.indexOf("ERROR") != -1 ||
+        response.indexOf("+CME ERROR") != -1 ||
+        response.indexOf("+CMS ERROR") != -1) {
+      // Give a few ms for trailing characters after OK/ERROR.
+      delay(15);
+      while (modemSerial.available()) {
+        char c = modemSerial.read();
+        response += c;
+      }
+      sawTerminal = true;
       break;
     }
+    delay(2);
   }
+
   response.trim();
-  return (response.length() > 0 && response.indexOf("ERROR") == -1);
+  const bool empty = (response.length() == 0);
+  const bool hasError =
+      (response.indexOf("+CME ERROR") != -1) ||
+      (response.indexOf("+CMS ERROR") != -1) ||
+      (response.indexOf("ERROR") != -1 && response.indexOf("OK") == -1);
+  const bool ok = (!empty && response.indexOf("OK") != -1 && !hasError);
+
+  if (!ok) {
+    Serial.printf("[MODEM] Command: %s\n", cmd.c_str());
+    if (empty) {
+      Serial.printf("[MODEM] Response: <empty/timeout after %lu ms>\n", timeout);
+      Serial.println("[MODEM] Reason: no UART data (modem busy, asleep, or I2S still holding DTR/RI)");
+    } else if (hasError) {
+      Serial.printf("[MODEM] Response: %s\n", response.c_str());
+      Serial.println("[MODEM] Reason: modem returned ERROR");
+    } else if (!sawTerminal) {
+      Serial.printf("[MODEM] Response: %s\n", response.c_str());
+      Serial.printf("[MODEM] Reason: timeout (%lu ms) without OK/ERROR\n", timeout);
+    } else {
+      Serial.printf("[MODEM] Response: %s\n", response.c_str());
+    }
+  }
+
+  if (modemAtMutex != nullptr) {
+    xSemaphoreGive(modemAtMutex);
+  }
+  return ok;
 }
 
 // Helper function to extract comma-separated values from NMEA strings
@@ -634,9 +933,11 @@ bool queryA7670InternalGNSS(double& lat, double& lon) {
 
   // If response has empty fields like "+CGNSSINFO: ,,,,,,,,", no satellite 3D fix yet
   if (line.indexOf(",,,,") != -1) {
+    static unsigned long lastSatLog = 0;
     String sats = getField(line, ',', 14);
-    if (sats.length() > 0 && sats != "0") {
-      Serial.printf("[GNSS] Satellites in view: %s (Acquiring lock... move outdoors if indoors)\n", sats.c_str());
+    if (sats.length() > 0 && sats != "0" && (millis() - lastSatLog > 30000)) {
+      lastSatLog = millis();
+      Serial.printf("[GNSS] Satellites in view: %s (no fix yet)\n", sats.c_str());
     }
     return false;
   }
@@ -730,43 +1031,22 @@ bool queryA7670CellularLBS(double& lat, double& lon) {
 
   unsigned long start = millis();
   String lbsResponse = "";
-  // Wait up to 10 seconds specifically for +CLBS: to arrive from cellular network
-  while (millis() - start < 10000) {
+  // Emergency budget: keep LBS under ~3.5s (no long fallback chain).
+  while (millis() - start < 3500) {
     while (modemSerial.available()) {
       char c = modemSerial.read();
       lbsResponse += c;
     }
-    // Check if +CLBS: result line arrived
     if (lbsResponse.indexOf("+CLBS:") != -1 && lbsResponse.indexOf("\n", lbsResponse.indexOf("+CLBS:")) != -1) {
       break;
     }
     if (lbsResponse.indexOf("ERROR") != -1 && lbsResponse.indexOf("+CLBS:") == -1) {
       break;
     }
-    delay(50);
+    delay(25);
   }
 
   Serial.println("[LBS] Raw modem response: " + lbsResponse);
-
-  // If AT+CLBS=1,1 was rejected or didn't return coordinates, try fallback AT+CLBS=1
-  if (lbsResponse.indexOf("+CLBS: 0") == -1) {
-    while (modemSerial.available()) modemSerial.read();
-    Serial.println("[LBS] Trying AT+CLBS=1 fallback...");
-    modemSerial.println("AT+CLBS=1");
-    start = millis();
-    lbsResponse = "";
-    while (millis() - start < 8000) {
-      while (modemSerial.available()) {
-        char c = modemSerial.read();
-        lbsResponse += c;
-      }
-      if (lbsResponse.indexOf("+CLBS:") != -1 && lbsResponse.indexOf("\n", lbsResponse.indexOf("+CLBS:")) != -1) {
-        break;
-      }
-      delay(50);
-    }
-    Serial.println("[LBS] Fallback response: " + lbsResponse);
-  }
 
   int idx = lbsResponse.indexOf("+CLBS: 0");
   if (idx != -1) {
@@ -867,51 +1147,33 @@ bool syncDeviceCoordinatesToFirestore(double lat, double lon) {
   return true;
 }
 
-// Obtains the current GPS location with high reliability (continuous background fix, active wait, last-known, and LBS fallback)
+// Ultra-fast emergency location: use cache first, else one quick LBS.
+// Never block SOS on GNSS AT commands (ERROR on this A7670E-FASE).
 bool getGPSLocation(double& lat, double& lon) {
-  Serial.println("[GPS] Querying exact GPS coordinates...");
+  Serial.println("[GPS] Emergency location (cache/LBS only)...");
 
-  // 1. If we already have a recent background fix (< 60 seconds old), use it immediately!
-  if (globalHasGPSFix && (millis() - globalLastFixTime < 60000)) {
+  // 1. Any recent cached point (boot LBS / prior SOS) — instant.
+  if (globalCurrentLat != 0.0 && globalCurrentLon != 0.0 &&
+      (millis() - globalLastFixTime < 3600000UL)) {
     lat = globalCurrentLat;
     lon = globalCurrentLon;
-    Serial.printf("[GPS] Immediate exact fix acquired: Lat: %.6f, Lon: %.6f (age: %lu ms)\n",
+    globalLocationSource = globalHasGPSFix ? "device_gps" : "last_known";
+    Serial.printf("[GPS] Instant cache: Lat: %.6f, Lon: %.6f (age %lu ms)\n",
                   lat, lon, millis() - globalLastFixTime);
     return true;
   }
 
-  // 2. Active listening window: read serial data from GPS and modem for up to 10 seconds
-  unsigned long start = millis();
-  while (millis() - start < 10000) {
-    processGPSStream();
-    if (globalHasGPSFix && (millis() - globalLastFixTime < 5000)) {
-      lat = globalCurrentLat;
-      lon = globalCurrentLon;
-      Serial.printf("[GPS] Live exact satellite lock established: Lat: %.6f, Lon: %.6f\n", lat, lon);
-      return true;
-    }
-
-    if (queryA7670InternalGNSS(lat, lon) || queryA7670CGPSINFO(lat, lon)) {
-      return true;
-    }
-
-    delay(200);
-  }
-
-  // 3. Try cellular tower LBS (Location Based Service) query via A7670 modem (works indoors!)
+  // 2. One live LBS query only.
   if (queryA7670CellularLBS(lat, lon)) {
+    globalLocationSource = "device_lbs";
+    globalLastFixTime = millis();
+    globalCurrentLat = lat;
+    globalCurrentLon = lon;
+    Serial.println("[GPS] Live LBS ready for SMS.");
     return true;
   }
 
-  // 4. If recent active lock failed but we have a valid historical fix, use last known exact position
-  if (globalCurrentLat != 0.0 && globalCurrentLon != 0.0) {
-    lat = globalCurrentLat;
-    lon = globalCurrentLon;
-    Serial.printf("[GPS] Using last known exact coordinates: Lat: %.6f, Lon: %.6f (age: %lu ms)\n",
-                  lat, lon, millis() - globalLastFixTime);
-    return true;
-  }
-
+  Serial.println("[GPS] No coords — sending SMS without location.");
   return false;
 }
 
@@ -1029,10 +1291,18 @@ bool triggerFirebaseAlert(double lat, double lon, const String& triggerType) {
 
   // Construct JSON body
   String jsonBody = "{\"fields\":{";
+  String alertFullName = (dynamicStudentName.length() > 0)
+      ? dynamicStudentName
+      : String(DEVICE_NAME);
+  String locSource = (globalLocationSource.length() > 0)
+      ? globalLocationSource
+      : "device_gps";
+
   jsonBody += "\"deviceId\":{\"stringValue\":\"" + String(DEVICE_ID) + "\"},";
   jsonBody += "\"uid\":{\"stringValue\":\"" + (dynamicStudentUid.length() > 0 ? dynamicStudentUid : String(DEVICE_ID)) + "\"},";
   jsonBody += "\"studentUid\":{\"stringValue\":\"" + (dynamicStudentUid.length() > 0 ? dynamicStudentUid : String(DEVICE_ID)) + "\"},";
-  jsonBody += "\"fullName\":{\"stringValue\":\"" + String(DEVICE_NAME) + "\"},";
+  jsonBody += "\"fullName\":{\"stringValue\":\"" + alertFullName + "\"},";
+  jsonBody += "\"deviceName\":{\"stringValue\":\"" + String(DEVICE_NAME) + "\"},";
   if (devicePhoneNumber.length() > 0) {
     jsonBody += "\"phoneNumber\":{\"stringValue\":\"" + devicePhoneNumber + "\"},";
   }
@@ -1055,8 +1325,10 @@ bool triggerFirebaseAlert(double lat, double lon, const String& triggerType) {
   jsonBody += "\"latitude\":" + String(lat, 7) + ",";
   jsonBody += "\"longitude\":" + String(lon, 7);
   jsonBody += "}},";
+  jsonBody += "\"latitude\":{\"doubleValue\":" + String(lat, 7) + "},";
+  jsonBody += "\"longitude\":{\"doubleValue\":" + String(lon, 7) + "},";
   jsonBody += "\"timestamp\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
-  jsonBody += "\"locationSource\":{\"stringValue\":\"device_gps\"},";
+  jsonBody += "\"locationSource\":{\"stringValue\":\"" + locSource + "\"},";
   jsonBody += "\"triggeredBy\":{\"stringValue\":\"iot_device\"},";
   jsonBody += "\"voiceKeyword\":{\"stringValue\":\"" + lastVoiceKeyword + "\"},";
   jsonBody += "\"smsSubmissionStatus\":{\"stringValue\":\"" + lastSmsSubmissionStatus + "\"},";
@@ -1205,7 +1477,10 @@ bool setupSMS() {
   sendATCommand("AT+CMEE=2", response, 2000);
   sendATCommand("AT+CMGF=1", response, 2000);
   sendATCommand("AT+CSCS=\"GSM\"", response, 2000);
+  // fo=17: SMS-SUBMIT without status-report request.
+  // SRR (49) + CNMI caused +CMS ERROR on Smart/TNT A7670E-FASE.
   sendATCommand("AT+CSMP=17,167,0,0", response, 2000);
+  Serial.printf("[SMS] CSMP (no SRR): %s\n", response.c_str());
 
   // Prefer Circuit-Switched SMS. Packet-domain SMS (CGSMS=2) commonly returns
   // "+CMS ERROR: unknown error" on PH LTE SIMs even when HTTPS data works.
@@ -1218,31 +1493,33 @@ bool setupSMS() {
     Serial.println("[SMS] WARNING: SMSC empty/unknown. Put this SIM in a phone, send any SMS, reinsert.");
   }
 
-  sendATCommand("AT+CNMI=2,1,0,0,0", response, 2000);
-  logSmsDiagnostics();
-  Serial.println("[SMS] SMS subsystem configured (CS preferred).");
+  // CNMI often returns "Operation not allowed" on this module — skip it.
+  Serial.println("[SMS] SMS subsystem configured (fast CS SMS, no delivery-report wait).");
+  Serial.println("[SMS] Serial TESTSMS = one test message to configured guardian #1 (no full SOS).");
   return true;
 }
 
 void logSmsDiagnostics() {
   String response;
   Serial.println("[SMS] ----- diagnostics -----");
-  sendATCommand("AT+CPIN?", response, 2000);
-  Serial.printf("[SMS] CPIN: %s\n", response.c_str());
-  sendATCommand("AT+CSQ", response, 2000);
-  Serial.printf("[SMS] CSQ: %s\n", response.c_str());
-  sendATCommand("AT+CREG?", response, 2000);
-  Serial.printf("[SMS] CREG: %s\n", response.c_str());
-  sendATCommand("AT+CEREG?", response, 2000);
-  Serial.printf("[SMS] CEREG: %s\n", response.c_str());
-  sendATCommand("AT+CGSMS?", response, 2000);
-  Serial.printf("[SMS] CGSMS?: %s\n", response.c_str());
-  sendATCommand("AT+CSCA?", response, 2000);
-  Serial.printf("[SMS] CSCA?: %s\n", response.c_str());
-  sendATCommand("AT+CPSI?", response, 3000);
-  Serial.printf("[SMS] CPSI: %s\n", response.c_str());
-  sendATCommand("ATI", response, 2000);
-  Serial.printf("[SMS] ATI: %s\n", response.c_str());
+  auto logAt = [&](const char* cmd, unsigned long timeout = 2000) {
+    bool ok = sendATCommand(cmd, response, timeout);
+    Serial.printf("[MODEM] Command: %s\n", cmd);
+    if (response.length() == 0) {
+      Serial.printf("[MODEM] Response: <empty/timeout after %lu ms>\n", timeout);
+    } else {
+      Serial.printf("[MODEM] Response: %s\n", response.c_str());
+    }
+    Serial.printf("[SMS] %s -> %s\n", cmd, ok ? "OK" : "FAIL");
+  };
+  logAt("AT+CPIN?");
+  logAt("AT+CSQ");
+  logAt("AT+CREG?");
+  logAt("AT+CEREG?");
+  logAt("AT+CGSMS?");
+  logAt("AT+CSCA?");
+  logAt("AT+CPSI?", 3000);
+  logAt("ATI");
   Serial.println("[SMS] ----- end diagnostics -----");
 }
 
@@ -1253,6 +1530,21 @@ void abortPendingSmsPrompt() {
   flushModemBuffer();
 }
 
+// Mask MSISDN for Serial logs (never print full guardian numbers).
+String maskPhoneForLog(const String& phone) {
+  if (phone.length() < 7) return "***";
+  return phone.substring(0, 4) + String("****") + phone.substring(phone.length() - 3);
+}
+
+bool isValidPhMobileIntl(const String& intl) {
+  // Philippine mobile: +639XXXXXXXXX (13 chars)
+  if (!intl.startsWith("+639") || intl.length() != 13) return false;
+  for (int i = 1; i < intl.length(); i++) {
+    if (!isDigit(intl.charAt(i))) return false;
+  }
+  return true;
+}
+
 // Cleanses, validates, and converts any raw phone number into standard international format (+639XXXXXXXXX)
 String formatPhoneNumberForSMS(const String& inputRaw) {
   String clean = "";
@@ -1261,6 +1553,10 @@ String formatPhoneNumberForSMS(const String& inputRaw) {
     if (isDigit(c) || (c == '+' && clean.length() == 0)) {
       clean += c;
     }
+  }
+  // International prefix 00xx → +xx
+  if (clean.startsWith("00")) {
+    clean = "+" + clean.substring(2);
   }
   if (clean.startsWith("+63") && clean.length() == 13) {
     return clean;
@@ -1286,52 +1582,167 @@ String formatPhoneNumberLocalPH(const String& intlOrLocal) {
   return intlOrLocal;
 }
 
+// Build deduped recipient list from Firestore-backed RAM fields (parent + guardians CSV).
+int collectConfiguredSmsRecipients(String* outRecipients, int maxRecipients) {
+  if (outRecipients == nullptr || maxRecipients <= 0) return 0;
+  int recipientCount = 0;
+
+  auto addUniqueRecipient = [&](const String& rawNum) {
+    if (recipientCount >= maxRecipients) return;
+    String formatted = formatPhoneNumberForSMS(rawNum);
+    formatted.trim();
+    if (!isValidPhMobileIntl(formatted)) {
+      if (formatted.length() > 0) {
+        Serial.printf("[SMS] Skipping invalid PH mobile candidate: %s\n", maskPhoneForLog(formatted).c_str());
+      }
+      return;
+    }
+    for (int i = 0; i < recipientCount; i++) {
+      if (outRecipients[i] == formatted) return;
+    }
+    outRecipients[recipientCount++] = formatted;
+  };
+
+  auto addCsvList = [&](const String& csv) {
+    int startIdx = 0;
+    int len = csv.length();
+    while (startIdx < len) {
+      int commaIdx = csv.indexOf(',', startIdx);
+      int semiIdx = csv.indexOf(';', startIdx);
+      int splitIdx = -1;
+      if (commaIdx != -1 && semiIdx != -1) splitIdx = (commaIdx < semiIdx) ? commaIdx : semiIdx;
+      else if (commaIdx != -1) splitIdx = commaIdx;
+      else if (semiIdx != -1) splitIdx = semiIdx;
+
+      if (splitIdx == -1) {
+        addUniqueRecipient(csv.substring(startIdx));
+        break;
+      }
+      addUniqueRecipient(csv.substring(startIdx, splitIdx));
+      startIdx = splitIdx + 1;
+    }
+  };
+
+  if (dynamicParentPhone.length() > 0) {
+    addUniqueRecipient(dynamicParentPhone);
+  }
+  if (dynamicGuardianPhonesCsv.length() > 0) {
+    addCsvList(dynamicGuardianPhonesCsv);
+  }
+
+  // Offline emergency fallback if Firestore never loaded numbers into RAM.
+  if (recipientCount == 0) {
+    Serial.println("[SMS] Using hardcoded fallback guardian numbers (Firestore empty).");
+    addUniqueRecipient(String(FALLBACK_PARENT_PHONE));
+    addCsvList(String(FALLBACK_GUARDIAN_PHONES_CSV));
+  }
+  return recipientCount;
+}
+
+// Wait for +CDS status report after +CMGS. Does not send another SMS.
+SmsOutcome waitForSmsDeliveryReport(int expectedMr) {
+  Serial.println("[SMS] SMS submitted to carrier (+CMGS). Waiting for delivery report (+CDS)...");
+  Serial.println("[SMS] Note: +CMGS/OK is NOT handset delivery confirmation.");
+
+  String urc = "";
+  unsigned long start = millis();
+  while (millis() - start < SMS_DELIVERY_REPORT_WAIT_MS) {
+    while (modemSerial.available()) {
+      urc += (char)modemSerial.read();
+    }
+
+    int cdsIdx = urc.indexOf("+CDS:");
+    if (cdsIdx != -1) {
+      // Text-mode: +CDS: <fo>,<mr>,[<ra>],[<tora>],<scts>,<dt>,<st>
+      int lineEnd = urc.indexOf('\n', cdsIdx);
+      String line = (lineEnd == -1) ? urc.substring(cdsIdx) : urc.substring(cdsIdx, lineEnd);
+      line.trim();
+      Serial.printf("[SMS] Delivery report raw: %s\n", line.c_str());
+
+      // Parse comma fields; last numeric field is TP-Status (0 = delivered to SME).
+      int st = -1;
+      int mr = -1;
+      int field = 0;
+      int p = line.indexOf(':');
+      if (p >= 0) p++;
+      while (p >= 0 && p < (int)line.length()) {
+        while (p < (int)line.length() && (line.charAt(p) == ' ' || line.charAt(p) == ',')) p++;
+        int q = p;
+        while (q < (int)line.length() && line.charAt(q) != ',') q++;
+        String tok = line.substring(p, q);
+        tok.trim();
+        if (tok.startsWith("\"")) {
+          // skip quoted address / timestamps
+        } else if (tok.length() > 0 && isDigit(tok.charAt(0))) {
+          if (field == 1) mr = tok.toInt();
+          st = tok.toInt(); // keep last numeric non-quoted as candidate status
+        }
+        field++;
+        if (q >= (int)line.length()) break;
+        p = q + 1;
+      }
+
+      if (expectedMr >= 0 && mr >= 0 && mr != expectedMr) {
+        Serial.printf("[SMS] Ignoring CDS for different MR (got %d, expected %d)\n", mr, expectedMr);
+        urc = urc.substring(cdsIdx + 5);
+        continue;
+      }
+
+      if (st == 0) {
+        Serial.println("[SMS] Delivery report: DELIVERED to handset (TP-Status=0).");
+        lastSmsOutcome = SMS_OUTCOME_DELIVERED;
+        return SMS_OUTCOME_DELIVERED;
+      }
+      if (st > 0) {
+        Serial.printf("[SMS] Delivery report: FAILED/pending (TP-Status=%d).\n", st);
+        lastSmsOutcome = SMS_OUTCOME_DELIVERY_FAILED;
+        return SMS_OUTCOME_DELIVERY_FAILED;
+      }
+      Serial.println("[SMS] Delivery report received but status could not be parsed.");
+      lastSmsOutcome = SMS_OUTCOME_SUBMITTED;
+      return SMS_OUTCOME_SUBMITTED;
+    }
+    delay(40);
+  }
+
+  Serial.println("[SMS] Delivery report unavailable (timeout). Carrier may not return +CDS on this network.");
+  lastSmsOutcome = SMS_OUTCOME_SUBMITTED;
+  return SMS_OUTCOME_SUBMITTED;
+}
+
 // Low-level AT+CMGS. smsServiceDomain: 1=CS preferred, 0=CS only, 2=PS preferred, 3=PS only
-bool sendSMSViaModem(const String& recipient, const String& message, int smsServiceDomain) {
+// primed=true skips repeated CMGF/CSMP/CGSMS setup between guardians in one SOS.
+SmsOutcome sendSMSViaModem(const String& recipient, const String& message, int smsServiceDomain, bool primed) {
   String response;
+  lastSmsOutcome = SMS_OUTCOME_FAIL;
   flushModemBuffer();
   abortPendingSmsPrompt();
 
   String safeMsg = message;
-  if (safeMsg.length() > 150) {
-    Serial.printf("[SMS] Warning: Message length (%d) trimmed to 150 chars.\n", safeMsg.length());
-    safeMsg = safeMsg.substring(0, 150);
+  if (safeMsg.length() > 140) {
+    safeMsg = safeMsg.substring(0, 140);
   }
 
-  sendATCommand("AT+CMEE=2", response, 1000);
-  sendATCommand("AT+CEREG?", response, 1500);
-  bool isRegistered = (response.indexOf(",1") != -1 || response.indexOf(",5") != -1);
-  if (!isRegistered) {
-    sendATCommand("AT+CREG?", response, 1500);
-    isRegistered = (response.indexOf(",1") != -1 || response.indexOf(",5") != -1);
+  if (!primed) {
+    if (!sendATCommand("AT+CMGF=1", response, 1200)) {
+      Serial.printf("[SMS] AT+CMGF=1 failed: %s\n", response.c_str());
+      return SMS_OUTCOME_FAIL;
+    }
+    sendATCommand("AT+CSCS=\"GSM\"", response, 600);
+    sendATCommand("AT+CSMP=17,167,0,0", response, 600);
+    sendATCommand("AT+CGSMS=" + String(smsServiceDomain), response, 800);
   }
-  if (!isRegistered) {
-    Serial.println("[SMS] Warning: not registered on CS/EPS. SMS may fail.");
-  }
-
-  if (!sendATCommand("AT+CMGF=1", response, 2000)) {
-    Serial.printf("[SMS] AT+CMGF=1 failed: %s\n", response.c_str());
-    Serial.println("[SMS] If CMGF always errors, this A7670 variant may not support SMS.");
-    return false;
-  }
-
-  sendATCommand("AT+CSCS=\"GSM\"", response, 1000);
-  sendATCommand("AT+CSMP=17,167,0,0", response, 1000);
-
-  String cgsmsCmd = "AT+CGSMS=" + String(smsServiceDomain);
-  sendATCommand(cgsmsCmd, response, 2000);
-  Serial.printf("[SMS] Using %s -> %s\n", cgsmsCmd.c_str(), response.c_str());
 
   while (modemSerial.available()) modemSerial.read();
 
   String sendSmsCmd = "AT+CMGS=\"" + recipient + "\"";
-  Serial.printf("[SMS] Issuing command: %s\n", sendSmsCmd.c_str());
+  Serial.printf("[SMS] CMGS -> %s\n", maskPhoneForLog(recipient).c_str());
   modemSerial.println(sendSmsCmd);
 
   unsigned long start = millis();
   bool gotPrompt = false;
   String promptResponse = "";
-  while (millis() - start < 8000) {
+  while (millis() - start < 3500) {
     if (modemSerial.available()) {
       char c = modemSerial.read();
       promptResponse += c;
@@ -1342,147 +1753,106 @@ bool sendSMSViaModem(const String& recipient, const String& message, int smsServ
       if (promptResponse.indexOf("ERROR") != -1) {
         Serial.printf("[SMS] Modem rejected CMGS: %s\n", promptResponse.c_str());
         abortPendingSmsPrompt();
-        return false;
+        return SMS_OUTCOME_FAIL;
       }
     }
-    delay(10);
+    delay(5);
   }
 
   if (!gotPrompt) {
     Serial.printf("[SMS] No '>' prompt. Modem: %s\n", promptResponse.c_str());
     abortPendingSmsPrompt();
-    return false;
+    return SMS_OUTCOME_FAIL;
   }
 
-  delay(200);
+  delay(40);
   modemSerial.print(safeMsg);
-  delay(200);
+  delay(40);
   modemSerial.write(26); // Ctrl+Z
 
   response = "";
   start = millis();
   unsigned long sawCmgsAt = 0;
-  while (millis() - start < 45000) {
+  int messageRef = -1;
+  bool submitted = false;
+  bool sawCmsError = false;
+  while (millis() - start < 8000) {
     while (modemSerial.available()) {
       char c = modemSerial.read();
       response += c;
     }
-    if (response.indexOf("+CMS ERROR") != -1) {
-      Serial.printf("[SMS] Rejected by network/modem: %s\n", response.c_str());
-      abortPendingSmsPrompt();
-      return false;
-    }
-    if (response.indexOf("+CMGS:") != -1) {
-      if (sawCmgsAt == 0) sawCmgsAt = millis();
+    int cmgsIdx = response.indexOf("+CMGS:");
+    if (cmgsIdx != -1) {
+      if (sawCmgsAt == 0) {
+        sawCmgsAt = millis();
+        int p = cmgsIdx + 6;
+        while (p < (int)response.length() && (response.charAt(p) == ' ' || response.charAt(p) == '\t')) p++;
+        messageRef = response.substring(p).toInt();
+      }
       if (response.indexOf("OK") != -1) {
-        Serial.printf("[SMS] Carrier accepted SMS: %s\n", response.c_str());
-        return true;
-      }
-      // Some A7670 builds emit +CMGS:<mr> then delay OK; accept if no ERROR for 4s
-      if (response.indexOf("ERROR") == -1 && (millis() - sawCmgsAt > 4000)) {
-        Serial.printf("[SMS] Accepting +CMGS without delayed OK: %s\n", response.c_str());
-        return true;
-      }
-    } else if (response.indexOf("ERROR") != -1) {
-      Serial.printf("[SMS] Rejected by network/modem: %s\n", response.c_str());
-      abortPendingSmsPrompt();
-      return false;
-    }
-    delay(50);
-  }
-
-  Serial.printf("[SMS] Timed out waiting for CMGS. Raw: %s\n", response.c_str());
-  abortPendingSmsPrompt();
-  return false;
-}
-
-bool sendSMSViaModemWithFallbacks(const String& recipientIntl, const String& message) {
-  // Strategy order addresses common A7670 "+CMS ERROR: unknown error" on LTE:
-  // 1) CS preferred + international MSISDN
-  // 2) CS only + international
-  // 3) CS preferred + local 09… format
-  // 4) PS preferred + international (last resort)
-  struct Attempt {
-    const char* label;
-    int domain;
-    bool useLocal;
-  };
-  const Attempt attempts[] = {
-    {"CS preferred / +63", 1, false},
-    {"CS only / +63", 0, false},
-    {"CS preferred / 09", 1, true},
-    {"PS preferred / +63", 2, false},
-  };
-
-  for (size_t i = 0; i < sizeof(attempts) / sizeof(attempts[0]); i++) {
-    String dest = attempts[i].useLocal ? formatPhoneNumberLocalPH(recipientIntl) : recipientIntl;
-    Serial.printf("\n[SMS] Attempt %d/%d: %s -> %s\n",
-                  (int)(i + 1), (int)(sizeof(attempts) / sizeof(attempts[0])),
-                  attempts[i].label, dest.c_str());
-    if (sendSMSViaModem(dest, message, attempts[i].domain)) {
-      return true;
-    }
-    delay(1500);
-    flushModemBuffer();
-  }
-  return false;
-}
-
-// Main high-level emergency SMS function: formats concise message with coordinates link and sends to all linked/added guardians
-bool sendSMSAlert(double lat, double lon, const String& triggerType) {
-  Serial.println("\n[SMS] =========================================");
-  Serial.println("[SMS] Preparing emergency SMS alert to guardian(s)...");
-  Serial.println("[SMS] =========================================");
-
-  logSmsDiagnostics();
-
-  // Build deduplicated list of guardian phone numbers (supports up to 12 dynamic guardian numbers)
-  String recipients[12];
-  int recipientCount = 0;
-
-  auto addUniqueRecipient = [&](const String& rawNum) {
-    if (recipientCount >= 12) return;
-    String formatted = formatPhoneNumberForSMS(rawNum);
-    formatted.trim();
-    if (formatted.length() < 7) return;
-    for (int i = 0; i < recipientCount; i++) {
-      if (recipients[i] == formatted) return;
-    }
-    recipients[recipientCount++] = formatted;
-  };
-
-  if (dynamicParentPhone.length() > 0) {
-    addUniqueRecipient(dynamicParentPhone);
-  }
-
-  if (dynamicGuardianPhonesCsv.length() > 0) {
-    int startIdx = 0;
-    int len = dynamicGuardianPhonesCsv.length();
-    while (startIdx < len) {
-      int commaIdx = dynamicGuardianPhonesCsv.indexOf(',', startIdx);
-      int semiIdx = dynamicGuardianPhonesCsv.indexOf(';', startIdx);
-      int splitIdx = -1;
-      if (commaIdx != -1 && semiIdx != -1) {
-        splitIdx = (commaIdx < semiIdx) ? commaIdx : semiIdx;
-      } else if (commaIdx != -1) {
-        splitIdx = commaIdx;
-      } else if (semiIdx != -1) {
-        splitIdx = semiIdx;
-      }
-
-      if (splitIdx == -1) {
-        addUniqueRecipient(dynamicGuardianPhonesCsv.substring(startIdx));
+        submitted = true;
         break;
-      } else {
-        addUniqueRecipient(dynamicGuardianPhonesCsv.substring(startIdx, splitIdx));
-        startIdx = splitIdx + 1;
       }
+      if (response.indexOf("+CMS ERROR") != -1) {
+        sawCmsError = true;
+        submitted = (messageRef >= 0);
+        break;
+      }
+      if (millis() - sawCmgsAt > 1200) {
+        submitted = true;
+        break;
+      }
+    } else if (response.indexOf("+CMS ERROR") != -1 ||
+               (response.indexOf("ERROR") != -1 && response.indexOf("OK") == -1)) {
+      Serial.printf("[SMS] Rejected: %s\n", response.c_str());
+      abortPendingSmsPrompt();
+      return SMS_OUTCOME_FAIL;
     }
+    delay(15);
   }
+
+  if (!submitted) {
+    Serial.printf("[SMS] CMGS timeout. Raw: %s\n", response.c_str());
+    abortPendingSmsPrompt();
+    return SMS_OUTCOME_FAIL;
+  }
+
+  Serial.printf(sawCmsError ? "[SMS] Submitted (+CMGS:%d, CMS quirk).\n" : "[SMS] Submitted (+CMGS:%d).\n",
+                messageRef);
+  lastSmsOutcome = SMS_OUTCOME_SUBMITTED;
+  return SMS_OUTCOME_SUBMITTED;
+}
+
+bool sendSMSViaModemWithFallbacks(const String& recipientIntl, const String& message, bool primed) {
+  // One fast attempt with local 09… (best for PH). Retry +63 only if needed.
+  String destLocal = formatPhoneNumberLocalPH(recipientIntl);
+  Serial.printf("[SMS] Send 09 -> %s\n", maskPhoneForLog(destLocal).c_str());
+  SmsOutcome outcome = sendSMSViaModem(destLocal, message, 1, primed);
+  if (outcome == SMS_OUTCOME_SUBMITTED || outcome == SMS_OUTCOME_DELIVERED) {
+    lastSmsOutcome = outcome;
+    return true;
+  }
+  delay(200);
+  flushModemBuffer();
+  Serial.printf("[SMS] Retry +63 -> %s\n", maskPhoneForLog(recipientIntl).c_str());
+  outcome = sendSMSViaModem(recipientIntl, message, 1, true);
+  if (outcome == SMS_OUTCOME_SUBMITTED || outcome == SMS_OUTCOME_DELIVERED) {
+    lastSmsOutcome = outcome;
+    return true;
+  }
+  lastSmsOutcome = SMS_OUTCOME_FAIL;
+  return false;
+}
+
+// Emergency SMS: shortest reliable text, all guardians, minimal modem setup.
+bool sendSMSAlert(double lat, double lon, const String& triggerType) {
+  Serial.println("\n[SMS] Emergency SMS dispatch...");
+
+  String recipients[12];
+  int recipientCount = collectConfiguredSmsRecipients(recipients, 12);
 
   if (recipientCount == 0) {
-    Serial.println("[SMS] WARNING: No parent or guardian numbers found in Firebase. SMS not sent.");
-    Serial.println("[SMS] Add devices/{id}.parentPhoneNumber and guardianPhonesCsv (or guardianPhones / additionalGuardians).");
+    Serial.println("[SMS] No guardian numbers — SMS not sent.");
     return false;
   }
 
@@ -1493,51 +1863,85 @@ bool sendSMSAlert(double lat, double lon, const String& triggerType) {
     triggerDesc = "GPS";
   }
 
-  // Keep first attempt short/plain GSM-7 (long URLs often trip CMS ERROR on some SIMs)
-  String shortMsg = "EMERGENCY ALERT: A request for help has been detected. Please check immediately.";
-  shortMsg += " [";
+  // Keep under ~70 chars for fastest CS SMS acceptance on Smart/TNT.
+  String shortMsg = "SW ";
   shortMsg += triggerDesc;
-  shortMsg += "]";
+  shortMsg += "! ";
   if (lat != 0.0 && lon != 0.0) {
-    shortMsg += " Loc:";
     shortMsg += String(lat, 5);
     shortMsg += ",";
     shortMsg += String(lon, 5);
+  } else {
+    shortMsg += "LOC pending";
   }
 
-  Serial.printf("[SMS] Total Guardian Recipients: %d\n", recipientCount);
-  Serial.println("[SMS] Message (" + String(shortMsg.length()) + " chars):\n" + shortMsg);
+  Serial.printf("[SMS] %d guardian(s). Msg (%d): %s\n",
+                recipientCount, shortMsg.length(), shortMsg.c_str());
 
   bool anySuccess = false;
   for (int r = 0; r < recipientCount; r++) {
-    Serial.printf("\n[SMS] Dispatching to Guardian %d/%d: %s\n", r + 1, recipientCount, recipients[r].c_str());
-    if (sendSMSViaModemWithFallbacks(recipients[r], shortMsg)) {
+    Serial.printf("[SMS] Guardian %d/%d %s\n",
+                  r + 1, recipientCount, maskPhoneForLog(recipients[r]).c_str());
+    const bool primed = (r > 0);
+    if (sendSMSViaModemWithFallbacks(recipients[r], shortMsg, primed)) {
       anySuccess = true;
-      Serial.printf("[SMS] [SUCCESS] Guardian %d (%s) SMS submitted to carrier.\n", r + 1, recipients[r].c_str());
+      Serial.printf("[SMS] Guardian %d: OK\n", r + 1);
     } else {
-      Serial.printf("[SMS] [WARNING] Failed to submit SMS to Guardian %d (%s).\n", r + 1, recipients[r].c_str());
+      Serial.printf("[SMS] Guardian %d: FAIL\n", r + 1);
     }
     if (r + 1 < recipientCount) {
-      delay(1500);
+      delay(150);
       flushModemBuffer();
     }
   }
 
-  if (anySuccess) {
-    lastSmsSubmissionStatus = "submitted";
-    Serial.println("[SMS] [SUCCESS] Emergency SMS submitted to carrier (+CMGS). Not a handset delivery receipt.");
-  } else {
-    lastSmsSubmissionStatus = "failed";
-    Serial.println("[SMS] [FAILED] All SMS strategies failed.");
-    Serial.println("[SMS] Checklist:");
-    Serial.println("  1) SIM can send SMS from a phone (same SIM)");
-    Serial.println("  2) Prepaid has SMS load / SMS not blocked");
-    Serial.println("  3) SMSC present in AT+CSCA? (send SMS once from a phone to populate)");
-    Serial.println("  4) Antenna connected; AT+CSQ rssi ideally >= 12");
-    Serial.println("  5) Module is not A7670E-LNXY-UBL (no SMS hardware support)");
+  lastSmsSubmissionStatus = anySuccess ? "submitted_unconfirmed" : "failed";
+  Serial.println(anySuccess ? "[SMS] Emergency SMS done." : "[SMS] Emergency SMS failed.");
+  return anySuccess;
+}
+
+// One-shot SMS test using configured Firestore recipients — no GPS/Firestore SOS alert.
+bool runManualSmsTest(int recipientIndex) {
+  Serial.println("\n[SMS] ===== MANUAL TESTSMS (single send, no full SOS) =====");
+  claimModemBusFromI2S("TESTSMS");
+
+  if (!ensureModemResponsive("TESTSMS")) {
+    Serial.println("[SMS] TESTSMS aborted: modem unresponsive.");
+    recoverMicrophoneListening();
+    return false;
   }
 
-  return anySuccess;
+  // Refresh guardians if possible; keep cached numbers if HTTP fails.
+  fetchDeviceConfig();
+
+  String recipients[12];
+  int recipientCount = collectConfiguredSmsRecipients(recipients, 12);
+  if (recipientCount == 0) {
+    Serial.println("[SMS] TESTSMS: no configured guardian numbers in RAM/Firestore.");
+    recoverMicrophoneListening();
+    return false;
+  }
+
+  if (recipientIndex < 1 || recipientIndex > recipientCount) {
+    recipientIndex = 1;
+  }
+  String dest = recipients[recipientIndex - 1];
+  Serial.printf("[SMS] TESTSMS target #%d/%d: %s\n",
+                recipientIndex, recipientCount, maskPhoneForLog(dest).c_str());
+
+  String msg = "Safewalk SMS test. Reply OK if received.";
+  bool ok = sendSMSViaModemWithFallbacks(dest, msg);
+  if (ok && lastSmsOutcome == SMS_OUTCOME_DELIVERED) {
+    Serial.println("[SMS] TESTSMS result: DELIVERED");
+  } else if (ok) {
+    Serial.println("[SMS] TESTSMS result: SUBMITTED (delivery unconfirmed)");
+  } else {
+    Serial.println("[SMS] TESTSMS result: FAILED");
+  }
+
+  recoverMicrophoneListening();
+  Serial.println("[SMS] ===== TESTSMS done =====\n");
+  return ok;
 }
 
 // Monitors modem serial UART stream for unsolicited result codes (URCs), such as incoming SMS (+CMTI)
@@ -1557,6 +1961,10 @@ void checkIncomingModemData() {
             handleIncomingSMS(smsIndex);
           }
         }
+      } else if (modemLineBuffer.startsWith("+CDS:")) {
+        Serial.printf("[SMS] Unsolicited delivery report: %s\n", modemLineBuffer.c_str());
+      } else if (modemLineBuffer.startsWith("+CDSI:")) {
+        Serial.printf("[SMS] Delivery report stored indicator: %s\n", modemLineBuffer.c_str());
       }
       modemLineBuffer = "";
     } else if (c != '\r') {
@@ -1626,7 +2034,8 @@ void handleIncomingSMS(int smsIndex) {
     if (destination.length() < 7) {
       Serial.println("[SMS] WARNING: No Firestore parent number to reply to. Status SMS skipped.");
     } else {
-      Serial.printf("[SMS] Replying to %s with coordinates (%d chars)...\n", destination.c_str(), reply.length());
+      Serial.printf("[SMS] Replying to %s with coordinates (%d chars)...\n",
+                    maskPhoneForLog(destination).c_str(), reply.length());
       sendSMSViaModemWithFallbacks(destination, reply);
     }
   }
@@ -1888,6 +2297,14 @@ bool fetchDeviceConfig() {
   Serial.println("[CONFIG] Fetching device registration config from Firestore...");
   String response;
 
+  if (!ensureAppNetwork()) {
+    Serial.println("[CONFIG] Packet data unavailable — cannot read Firestore guardians.");
+    Serial.printf("[CONFIG] Cached recipients still in RAM: parent=%s guardians=%s\n",
+                  dynamicParentPhone.length() ? "(set)" : "(empty)",
+                  dynamicGuardianPhonesCsv.length() ? "(set)" : "(empty)");
+    return false;
+  }
+
   // Parentheses in "(default)" make the A7670 reject AT+HTTPPARA. Percent-encoding is valid for this API.
   String url = "https://firestore.googleapis.com/v1/projects/";
   url += FIREBASE_PROJECT_ID;
@@ -1907,9 +2324,18 @@ bool fetchDeviceConfig() {
     sendATCommand("AT+CSSLCFG=\"enableSNI\",0,1", response, 3000);
 
     if (!sendATCommand("AT+HTTPINIT", response, 5000)) {
-      Serial.println("[CONFIG] AT+HTTPINIT failed: " + response);
+      Serial.println("[MODEM] HTTP initialization failed");
+      if (response.length() == 0) {
+        Serial.println("[MODEM] Reason: empty response / timeout on AT+HTTPINIT");
+      } else {
+        Serial.printf("[MODEM] Reason: %s\n", response.c_str());
+      }
+      // Stale HTTP session or PDP flap — term, re-open data, retry.
+      sendATCommand("AT+HTTPTERM", response, 2000);
+      ensureAppNetwork();
       continue;
     }
+    Serial.println("[CONFIG] AT+HTTPINIT OK");
 
     sendATCommand("AT+HTTPSSL=1", response, 3000);
     sendATCommand("AT+HTTPPARA=\"CID\",1", response, 3000);
@@ -2132,19 +2558,23 @@ static volatile int micChannel = MIC_I2S_RIGHT_CHANNEL;
 
 static TaskHandle_t micTaskHandle = nullptr;
 static portMUX_TYPE micMux = portMUX_INITIALIZER_UNLOCKED;
-static volatile bool micPaused = true;
 static int16_t micSlice[2][EI_CLASSIFIER_SLICE_SIZE];
 static uint16_t micSliceLevels[2][MIC_BLOCKS_PER_SLICE];
 static volatile int8_t micReadySlot = -1;
 static volatile int8_t micBusySlot = -1;
 static volatile uint32_t micDroppedSlices = 0;
-static float voiceRoomLevel = -1.0f;
+static float voiceRoomLevel = -1.0f;       // adaptive noise floor (mean abs level)
+static uint8_t voiceNoiseCalCount = 0;     // quiet slices used to seed the floor
+static uint8_t voiceHelpHitBits = 0;       // rolling last-3 HELP hits (bit0=newest)
+static uint8_t voiceTabangHitBits = 0;     // rolling last-3 TABANG hits
 static float micAgcGain = MIC_AGC_START_GAIN;
 
 // INMP441 24-bit word in 32-bit I2S slot -> DC block -> soft AGC -> int16 for Edge Impulse.
 static inline int16_t micSampleFromRaw(int32_t raw32) {
-  // Top 16 bits of the 24-bit left-justified mic word (standard INMP441 → int16).
+  // Smaller shift = louder audio for the keyword model (must still clip to int16).
   int32_t s32 = raw32 >> MIC_I2S_SHIFT;
+  if (s32 > 32767) s32 = 32767;
+  if (s32 < -32768) s32 = -32768;
 
   float x = (float)s32;
   if (!micDcPrimed) {
@@ -2171,6 +2601,12 @@ static void micCaptureTask(void* arg) {
   uint32_t rmsCount = 0;
 
   for (;;) {
+    // Modem owns GPIO25/33 — I2S driver is uninstalled; do not call i2s_read.
+    if (modemOwnsSharedPins || !i2sDriverInstalled) {
+      vTaskDelay(pdMS_TO_TICKS(40));
+      continue;
+    }
+
     size_t bytesRead = 0;
     esp_err_t err = i2s_read(I2S_PORT, raw, sizeof(raw), &bytesRead, portMAX_DELAY);
     if (err != ESP_OK || bytesRead == 0) {
@@ -2244,6 +2680,13 @@ static void micCaptureTask(void* arg) {
 bool initI2SMicrophone() {
   Serial.println("[I2S] Initializing INMP441 (RIGHT channel + AGC) for Edge Impulse...");
 
+  // If re-entering after an SOS, previous uninstall may have left pins as GPIO.
+  if (i2sDriverInstalled) {
+    i2s_driver_uninstall(I2S_PORT);
+    i2sDriverInstalled = false;
+  }
+  modemOwnsSharedPins = false;
+
   i2s_config_t i2s_config = {
     .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
     .sample_rate = SAMPLE_RATE,
@@ -2272,11 +2715,15 @@ bool initI2SMicrophone() {
   esp_err_t err = i2s_driver_install(I2S_PORT, &i2s_config, 0, NULL);
   if (err != ESP_OK) {
     Serial.printf("[I2S] ERROR: Driver install failed (%d)\n", err);
+    i2sDriverInstalled = false;
     return false;
   }
+  i2sDriverInstalled = true;
   err = i2s_set_pin(I2S_PORT, &pin_config);
   if (err != ESP_OK) {
     Serial.printf("[I2S] ERROR: Set pin failed (%d)\n", err);
+    i2s_driver_uninstall(I2S_PORT);
+    i2sDriverInstalled = false;
     return false;
   }
   gpio_set_pull_mode((gpio_num_t)I2S_SD, GPIO_PULLDOWN_ONLY);
@@ -2316,6 +2763,8 @@ bool initI2SMicrophone() {
                 (unsigned long long)(frames ? energy[0] / frames : 0),
                 (unsigned long long)(frames ? energy[1] / frames : 0),
                 micChannel ? "RIGHT" : "LEFT", MIC_I2S_SHIFT);
+  Serial.println("[I2S] Tip: when you say HELP, Serial lvl should jump to ~2000–12000.");
+  Serial.println("[I2S] If lvl stays under ~800, lower MIC_I2S_SHIFT (try 11). If clipped, raise it.");
 
   micDcPrimed = false;
   micAgcGain = MIC_AGC_START_GAIN;
@@ -2328,7 +2777,7 @@ bool initI2SMicrophone() {
       return false;
     }
   }
-  Serial.println("[I2S] INMP441 ready (DC + AGC). Say HELP or TABANG after Listening.");
+  Serial.println("[I2S] INMP441 ready (DC + AGC). Say HELP close to the mic.");
   return true;
 }
 
@@ -2336,31 +2785,25 @@ bool initI2SMicrophone() {
 // IMPORTANT: do NOT allocate EI_CLASSIFIER_RAW_SAMPLE_COUNT (32000) here — that is 64KB
 // and can starve the ESP32 when TinyGSM/HTTP are also loaded. Use slice buffers only.
 static int8_t ei_active_slot = -1;            // micSlice[] index the classifier is reading
-static bool ei_classifier_ready = false;
 static bool ei_classifier_inited = false;
 static uint8_t ei_warmup_slices = 0;
 static uint8_t voiceLoudBlocks[EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW]; // speech-level blocks per recent slice
 static uint8_t voiceLoudIndex = 0;
-static uint8_t voiceHelpHits = 0;             // Bit history: HELP matched in the last 3 slices
-static uint8_t voiceTabangHits = 0;           // Bit history: TABANG matched in the last 3 slices
+static uint8_t voiceHelpStreak = 0;           // Consecutive HELP-valid slices
+static uint8_t voiceTabangStreak = 0;         // Consecutive TABANG-valid slices
 
-static bool labelMentions(const char* label, const char* needle) {
-  if (label == nullptr || needle == nullptr) return false;
-  size_t nLen = strlen(needle);
-  if (nLen == 0) return false;
-  for (const char* p = label; *p; ++p) {
-    size_t i = 0;
-    while (i < nLen) {
-      char a = p[i];
-      char b = needle[i];
-      if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-      if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
-      if (a != b) break;
-      i++;
-    }
-    if (i == nLen) return true;
+// Strict case-insensitive full-string equality (NOT substring).
+// Rejects "helpful", "helping", "tabangan", etc.
+static bool labelEqualsExact(const char* label, const char* expected) {
+  if (label == nullptr || expected == nullptr) return false;
+  while (*label && *expected) {
+    char a = *label++;
+    char b = *expected++;
+    if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+    if (a != b) return false;
   }
-  return false;
+  return *label == 0 && *expected == 0;
 }
 
 // Extra scale applied in the EI callback so each slice lands near training RMS.
@@ -2409,9 +2852,9 @@ static void recordMicClipToSerial(const char* label) {
     return;
   }
 
-  // Fixed gain for consistent training clips; keep capture task running.
+  // Match live listening gain — high REC gain caused creeky clipped WAVs.
   float savedGain = micAgcGain;
-  micAgcGain = 16.0f;
+  micAgcGain = MIC_AGC_START_GAIN;
   micPaused = false;
   ei_classifier_ready = false; // pause classify while we harvest slices
 
@@ -2497,8 +2940,9 @@ static bool serialCmdStartsWith(const char* line, const char* prefix) {
   return true;
 }
 
-// Defense / Serial backup: HELP|TABANG = SOS. REC help|tabang|noise = train clip.
-static bool checkSerialVoiceCommand() {
+// USB Serial: REC help|tabang|noise = dataset capture ONLY.
+// Typing HELP/TABANG must NOT bypass mic classification / trigger SOS.
+static void serviceSerialVoiceCommands() {
   static char buf[40];
   static uint8_t len = 0;
   while (Serial.available() > 0) {
@@ -2526,7 +2970,6 @@ static bool checkSerialVoiceCommand() {
         if (label[0] == 0) {
           strncpy(label, "noise", sizeof(label) - 1);
         }
-        // Map common aliases to EI class names used in the project.
         if (serialCmdEquals(label, "help")) {
           recordMicClipToSerial("help");
         } else if (serialCmdEquals(label, "tabang")) {
@@ -2537,18 +2980,36 @@ static bool checkSerialVoiceCommand() {
         } else {
           recordMicClipToSerial(label);
         }
-        return false; // not an SOS
+        continue;
       }
 
-      if (serialCmdEquals(buf, "HELP")) {
-        lastVoiceKeyword = "HELP";
-        Serial.println("[VOICE] Serial command HELP -> SOS");
-        return true;
+      // One controlled SMS via existing pipeline (configured guardian only).
+      if (serialCmdEquals(buf, "TESTSMS") || serialCmdStartsWith(buf, "TESTSMS ")) {
+        int idx = 1;
+        const char* p = buf + 7;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p >= '0' && *p <= '9') {
+          idx = atoi(p);
+          if (idx < 1) idx = 1;
+        }
+        runManualSmsTest(idx);
+        continue;
       }
-      if (serialCmdEquals(buf, "TABANG")) {
-        lastVoiceKeyword = "TABANG";
-        Serial.println("[VOICE] Serial command TABANG -> SOS");
-        return true;
+
+      if (serialCmdEquals(buf, "MICDIAG") || serialCmdEquals(buf, "MICDIAG ON")) {
+        micDiagEnabled = true;
+        Serial.println("[MIC] Diagnostic mode ON (MICDIAG OFF to disable).");
+        continue;
+      }
+      if (serialCmdEquals(buf, "MICDIAG OFF")) {
+        micDiagEnabled = false;
+        Serial.println("[MIC] Diagnostic mode OFF.");
+        continue;
+      }
+
+      // Explicitly reject Serial SOS shortcuts — mic path only.
+      if (serialCmdEquals(buf, "HELP") || serialCmdEquals(buf, "TABANG")) {
+        Serial.println("[VOICE] Serial HELP/TABANG ignored (mic-only SOS). Use REC or TESTSMS.");
       }
       continue;
     }
@@ -2558,13 +3019,11 @@ static bool checkSerialVoiceCommand() {
       len = 0;
     }
   }
-  return false;
 }
 
-// The capture task keeps draining the microphone during an alert, but the audio is discarded.
+// Stop mic classify AND release shared DTR/RI pins so the A7670 can answer AT.
 static void pauseMicrophoneForAlert() {
-  micPaused = true;
-  ei_classifier_ready = false;
+  claimModemBusFromI2S("SOS alert");
 }
 
 // Restart listening from a clean state: after boot, after an SOS, or after a failed classify.
@@ -2578,14 +3037,22 @@ void recoverMicrophoneListening() {
 
   ei_active_slot = -1;
   ei_warmup_slices = 0;
-  voiceHelpHits = 0;
-  voiceTabangHits = 0;
+  voiceHelpStreak = 0;
+  voiceTabangStreak = 0;
+  voiceHelpHitBits = 0;
+  voiceTabangHitBits = 0;
+  voiceNoiseCalCount = 0;
   memset(voiceLoudBlocks, 0, sizeof(voiceLoudBlocks));
   voiceLoudIndex = 0;
   voiceSliceWasQuiet = true;
   voiceRoomLevel = -1.0f;
   micDcPrimed = false;
   micAgcGain = MIC_AGC_START_GAIN;
+
+  releaseModemBusToI2S();
+  if (!i2sDriverInstalled) {
+    initI2SMicrophone();
+  }
 
   if (ei_classifier_inited) {
     run_classifier_deinit();
@@ -2597,11 +3064,12 @@ void recoverMicrophoneListening() {
 }
 
 // Official Edge Impulse continuous path:
-// capture task fills a half-second slice -> run_classifier_continuous() -> check Help/Tabang.
+// capture task fills a half-second slice -> run_classifier_continuous() ->
+// strict exact HELP/TABANG only (no substring, no Serial SOS bypass).
 bool checkVoiceHelpTrigger() {
   serviceSosButtons();
   if (sosPressPending) return false;
-  if (checkSerialVoiceCommand()) return true;
+  serviceSerialVoiceCommands(); // REC training only — never returns SOS
   if (micTaskHandle == nullptr) return false;
 
   if (!ei_classifier_ready) {
@@ -2626,7 +3094,7 @@ bool checkVoiceHelpTrigger() {
     return false;
   }
 
-  // Normalize this slice toward training-like RMS before EI reads it.
+  // Light per-slice normalize only — never boost quiet ambient by 8x (false SOS cause).
   {
     double acc = 0.0;
     for (size_t i = 0; i < EI_CLASSIFIER_SLICE_SIZE; i++) {
@@ -2637,31 +3105,37 @@ bool checkVoiceHelpTrigger() {
     if (rms < 1.0f) rms = 1.0f;
     float scale = MIC_AGC_TARGET_RMS / rms;
     if (scale < 0.5f) scale = 0.5f;
-    if (scale > 8.0f) scale = 8.0f;
+    if (scale > MIC_SLICE_SCALE_MAX) scale = MIC_SLICE_SCALE_MAX;
     eiSliceScale = scale;
   }
 
   // Loudness of this slice, in 20 ms blocks.
   uint16_t sliceQuietest = 65535;
   uint16_t sliceLoudest = 0;
+  uint32_t sliceLevelSum = 0;
   for (size_t b = 0; b < MIC_BLOCKS_PER_SLICE; b++) {
     uint16_t level = micSliceLevels[slot][b];
+    sliceLevelSum += level;
     if (level < sliceQuietest) sliceQuietest = level;
     if (level > sliceLoudest) sliceLoudest = level;
   }
+  const float sliceMean =
+      (float)sliceLevelSum / (float)MIC_BLOCKS_PER_SLICE;
+  const float peakOverMean =
+      (sliceMean > 1.0f) ? ((float)sliceLoudest / sliceMean) : 1.0f;
 
-  // Room noise follows the quietest block: down quickly, up slowly, so speech does not raise it.
+  // Adaptive noise floor seeded from quietest part of first slice (not speech peaks).
+  // Preliminary speechLevel uses last floor (refined after classify for logging).
   if (voiceRoomLevel < 0.0f) {
     voiceRoomLevel = (float)sliceQuietest;
-  } else if ((float)sliceQuietest < voiceRoomLevel) {
-    voiceRoomLevel += ((float)sliceQuietest - voiceRoomLevel) * 0.5f;
-  } else {
-    voiceRoomLevel += ((float)sliceQuietest - voiceRoomLevel) * 0.05f;
+    if (voiceRoomLevel < 1.0f) voiceRoomLevel = (float)sliceMean;
   }
-  if (voiceRoomLevel < 1.0f) voiceRoomLevel = 1.0f;
+  if (voiceRoomLevel < VOICE_NOISE_FLOOR_MIN) voiceRoomLevel = VOICE_NOISE_FLOOR_MIN;
+  if (voiceRoomLevel > VOICE_NOISE_FLOOR_MAX) voiceRoomLevel = VOICE_NOISE_FLOOR_MAX;
 
-  float speechLevel = voiceRoomLevel * VOICE_LEVEL_OVER_ROOM;
-  if (speechLevel < VOICE_LEVEL_MIN) speechLevel = VOICE_LEVEL_MIN;
+  float speechLevel = voiceRoomLevel * VOICE_SPEECH_OVER_FLOOR;
+  if (speechLevel < VOICE_SPEECH_THRESHOLD_MIN) speechLevel = VOICE_SPEECH_THRESHOLD_MIN;
+  if (speechLevel > VOICE_SPEECH_THRESHOLD_MAX) speechLevel = VOICE_SPEECH_THRESHOLD_MAX;
 
   uint8_t loudBlocks = 0;
   for (size_t b = 0; b < MIC_BLOCKS_PER_SLICE; b++) {
@@ -2670,7 +3144,6 @@ bool checkVoiceHelpTrigger() {
   voiceLoudBlocks[voiceLoudIndex] = loudBlocks;
   voiceLoudIndex = (uint8_t)((voiceLoudIndex + 1) % EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW);
 
-  // The model looks at the last 2 s, so speech anywhere in that window counts.
   uint16_t windowLoudBlocks = 0;
   for (size_t i = 0; i < EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW; i++) {
     windowLoudBlocks += voiceLoudBlocks[i];
@@ -2701,6 +3174,9 @@ bool checkVoiceHelpTrigger() {
     ei_warmup_slices++;
     voiceSliceWasQuiet = true;
     if (ei_warmup_slices == EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW) {
+      Serial.println("[VOICE] Microphone audio captured");
+      Serial.printf("[VOICE] Audio format validated (%d Hz, int16, continuous %d-slice window)\n",
+                    (int)EI_CLASSIFIER_FREQUENCY, (int)EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW);
       Serial.printf("[VOICE] Listening on the %s slot. Room noise level %.0f. Speech counts from level %.0f.\n",
                     micChannel ? "RIGHT" : "LEFT", voiceRoomLevel, speechLevel);
       // Must stay well under 500 ms, or half-second slices are skipped.
@@ -2715,130 +3191,258 @@ bool checkVoiceHelpTrigger() {
     return false;
   }
 
-  // loop() was busy (GPS / modem) and missed audio: matches on either side of the gap do not add up.
+  // Dropped slices break rolling confirm history.
   if (droppedSlices > 0) {
-    voiceHelpHits = 0;
-    voiceTabangHits = 0;
+    voiceHelpStreak = 0;
+    voiceTabangStreak = 0;
+    voiceHelpHitBits = 0;
+    voiceTabangHitBits = 0;
   }
 
   float helpScore = 0.0f;
   float tabangScore = 0.0f;
   float noiseScore = 0.0f;
+  const char* topLabel = nullptr;
+  float topScore = -1.0f;
+  bool sawUnknownLabel = false;
 
   for (size_t ix = 0; ix < EI_CLASSIFIER_LABEL_COUNT; ix++) {
     const char* label = result.classification[ix].label;
     float score = result.classification[ix].value;
+    if (label == nullptr) continue;
 
-    if (labelMentions(label, "tabang")) {
-      tabangScore = score;
-    } else if (labelMentions(label, "help")) {
+    if (score > topScore) {
+      topScore = score;
+      topLabel = label;
+    }
+
+    // Exact labels only — model classes are "help", "Tabang", "Noise".
+    if (labelEqualsExact(label, "help")) {
       helpScore = score;
-    } else if (labelMentions(label, "noise") || labelMentions(label, "unknown") ||
-               labelMentions(label, "silence")) {
+    } else if (labelEqualsExact(label, "Tabang")) {
+      tabangScore = score;
+    } else if (labelEqualsExact(label, "Noise") ||
+               labelEqualsExact(label, "unknown") ||
+               labelEqualsExact(label, "silence")) {
       noiseScore = score;
+    } else {
+      sawUnknownLabel = true;
     }
   }
 
-  // A keyword only counts when speech-level sound was heard inside the model's 2 s window.
-  // Noise-heavy models rarely beat Noise=0.9+, so accept a clear keyword lead vs the other
-  // keyword even when Noise is still slightly higher (imbalance workaround).
-  const bool speechHeard = (windowLoudBlocks >= VOICE_MIN_LOUD_BLOCKS);
-  const bool helpHit =
-      speechHeard &&
+  // Soft energy gate — spoken HELP levels are often only slightly above floor.
+  const float snrOverRoom =
+      (voiceRoomLevel > 1.0f) ? ((float)sliceLoudest / voiceRoomLevel) : 1.0f;
+
+  float softNeed = voiceRoomLevel * VOICE_SOFT_OVER_FLOOR;
+  if (softNeed < VOICE_SPEECH_THRESHOLD_MIN * 0.70f) softNeed = VOICE_SPEECH_THRESHOLD_MIN * 0.70f;
+  // Used only for keyword accept — keep permissive so real HELP is not rejected.
+  const bool softSpeech =
+      ((float)sliceLoudest >= softNeed) ||
+      ((float)sliceMean >= voiceRoomLevel * 1.03f) ||
+      (snrOverRoom >= 1.08f);
+
+  const bool midEnergy =
+      ((float)sliceLoudest >= speechLevel) ||
+      ((float)sliceLoudest >= softNeed) ||
+      (snrOverRoom >= VOICE_MID_SNR_MIN && (float)sliceMean >= voiceRoomLevel * 1.04f);
+  const bool midShape =
+      (peakOverMean >= VOICE_MID_PEAK_OVER_MEAN) ||
+      (snrOverRoom >= VOICE_MID_SNR_MIN) ||
+      (loudBlocks >= 1) ||
+      (windowLoudBlocks >= 1);
+  const bool speechHeard = midEnergy && midShape;
+
+  const bool helpIsTop = labelEqualsExact(topLabel, "help");
+  const bool helpStrong = (helpScore >= HELP_SCORE_INSTANT) && helpIsTop;
+
+  // HELP-only: must be top label, strong vs Noise and Tabang. TABANG never arms SOS.
+  const bool helpClassOk =
+      helpIsTop &&
       (helpScore >= HELP_SCORE_MIN) &&
-      (helpScore >= tabangScore) &&
-      (helpScore >= noiseScore * 0.55f);
-  const bool tabangHit =
-      speechHeard &&
-      (tabangScore >= TABANG_SCORE_MIN) &&
-      (tabangScore > helpScore) &&
-      (tabangScore >= noiseScore * 0.55f);
+      (helpScore >= tabangScore + VOICE_LABEL_MARGIN) &&
+      (helpScore >= noiseScore + VOICE_KEYWORD_MARGIN) &&
+      (helpStrong || noiseScore <= VOICE_NOISE_MAX);
+  const bool tabangClassOk = false; // intentionally disabled
 
-  voiceHelpHits = (uint8_t)(((voiceHelpHits << 1) | (helpHit ? 1 : 0)) & 0x07);
-  voiceTabangHits = (uint8_t)(((voiceTabangHits << 1) | (tabangHit ? 1 : 0)) & 0x07);
-  voiceSliceWasQuiet = !helpHit && !tabangHit;
+  // Instant HELP: trust very high score. Mid HELP: need speech energy + 2-of-3.
+  const bool helpHit = helpClassOk && (helpStrong || softSpeech || speechHeard);
+  const bool tabangHit = false;
+  const bool helpInstant = helpHit && helpStrong;
+  const bool tabangInstant = false;
+  (void)VOICE_ACCEPT_TABANG;
+  (void)tabangClassOk;
 
-  static unsigned long lastQuietLog = 0;
-  static unsigned long lastHeardLog = 0;
-  const bool interesting =
-      helpHit || tabangHit ||
-      helpScore >= 0.08f || tabangScore >= 0.08f;
-  if (loudBlocks > 0 || interesting) {
-    lastQuietLog = millis();
-    if (interesting || (millis() - lastHeardLog > VOICE_HEARD_LOG_MS)) {
-      lastHeardLog = millis();
-      Serial.printf("[VOICE] Heard (lvl %u room %.0f agc %.1f x%.1f speech=%d): help=%.2f Tabang=%.2f Noise=%.2f\n",
-                    sliceLoudest, voiceRoomLevel, micAgcGain, eiSliceScale, speechHeard ? 1 : 0,
-                    helpScore, tabangScore, noiseScore);
+  // Quiet / floor tracking MUST stay strict — do not couple to softSpeech or
+  // re-arm quiet streak never builds after SOS.
+  const bool ambientQuiet =
+      (noiseScore >= 0.55f) &&
+      (helpScore < 0.30f) &&
+      (tabangScore < 0.30f) &&
+      ((float)sliceLoudest < speechLevel) &&
+      ((float)sliceMean <= voiceRoomLevel * 1.12f);
+  const bool noiseDominant = ambientQuiet;
+  if (noiseDominant || voiceNoiseCalCount < VOICE_NOISE_CAL_SLICES) {
+    float sample = (float)sliceMean;
+    if (sample < (float)sliceQuietest * 1.15f) {
+      if (voiceNoiseCalCount < VOICE_NOISE_CAL_SLICES) {
+        voiceRoomLevel = (voiceNoiseCalCount == 0)
+                             ? sample
+                             : (voiceRoomLevel * 0.7f + sample * 0.3f);
+        voiceNoiseCalCount++;
+        if (voiceNoiseCalCount == VOICE_NOISE_CAL_SLICES) {
+          Serial.printf("[MIC] Noise-floor calibrated: %.0f (speech threshold %.0f)\n",
+                        voiceRoomLevel, voiceRoomLevel * VOICE_SPEECH_OVER_FLOOR);
+        }
+      } else if (sample < voiceRoomLevel) {
+        voiceRoomLevel += (sample - voiceRoomLevel) * 0.35f; // down fast
+      } else {
+        voiceRoomLevel += (sample - voiceRoomLevel) * 0.02f; // up very slow
+      }
+      if (voiceRoomLevel < VOICE_NOISE_FLOOR_MIN) voiceRoomLevel = VOICE_NOISE_FLOOR_MIN;
+      if (voiceRoomLevel > VOICE_NOISE_FLOOR_MAX) voiceRoomLevel = VOICE_NOISE_FLOOR_MAX;
+      speechLevel = voiceRoomLevel * VOICE_SPEECH_OVER_FLOOR;
+      if (speechLevel < VOICE_SPEECH_THRESHOLD_MIN) speechLevel = VOICE_SPEECH_THRESHOLD_MIN;
+      if (speechLevel > VOICE_SPEECH_THRESHOLD_MAX) speechLevel = VOICE_SPEECH_THRESHOLD_MAX;
     }
-  } else if (VOICE_QUIET_LOG_MS > 0 && (millis() - lastQuietLog > VOICE_QUIET_LOG_MS)) {
-    lastQuietLog = millis();
-    Serial.printf("[VOICE] Quiet (lvl %u room %.0f agc %.1f need %.0f)\n",
-                  sliceLoudest, voiceRoomLevel, micAgcGain, speechLevel);
   }
 
-  static unsigned long lastTooQuietLog = 0;
-  if (!speechHeard &&
-      (helpScore >= HELP_SCORE_MIN || tabangScore >= TABANG_SCORE_MIN) &&
-      (millis() - lastTooQuietLog > 3000)) {
-    lastTooQuietLog = millis();
-    Serial.printf("[VOICE] Score ignored (too quiet lvl %u need %.0f): help=%.2f Tabang=%.2f\n",
-                  sliceLoudest, speechLevel, helpScore, tabangScore);
+  // Rolling 3-slice confirm: need 2 hits in last 3 (tolerates one weak middle slice).
+  voiceHelpHitBits = (uint8_t)(((voiceHelpHitBits << 1) | (helpHit ? 1 : 0)) & 0x07);
+  voiceTabangHitBits = (uint8_t)(((voiceTabangHitBits << 1) | (tabangHit ? 1 : 0)) & 0x07);
+  auto popcount3 = [](uint8_t bits) -> uint8_t {
+    return (uint8_t)(((bits >> 0) & 1) + ((bits >> 1) & 1) + ((bits >> 2) & 1));
+  };
+  voiceHelpStreak = popcount3(voiceHelpHitBits);
+  voiceTabangStreak = popcount3(voiceTabangHitBits);
+
+  // Quiet for floor cal = ambient Noise. Quiet for re-arm = no keyword hit
+  // (room noise was preventing re-arm forever: "0 s left, then ~3 s quiet").
+  voiceSliceWasQuiet = noiseDominant;
+  if (!helpHit && !tabangHit) {
+    if (voiceQuietStreak < 60000) voiceQuietStreak++;
+  } else {
+    voiceQuietStreak = 0;
+  }
+
+  static unsigned long lastHeardLog = 0;
+  static unsigned long lastRejectLog = 0;
+  static unsigned long lastWaitLog = 0;
+  static unsigned long lastDiagLog = 0;
+
+  // Only log when HELP activity is interesting — ignore Tabang as a trigger path.
+  const bool voiceActivity =
+      helpHit || helpClassOk || helpScore >= 0.55f;
+  const bool interesting = voiceActivity || micDiagEnabled;
+
+  if (interesting && (millis() - lastDiagLog > VOICE_DIAG_LOG_MS)) {
+    lastDiagLog = millis();
+    if (micDiagEnabled) {
+      Serial.printf("[MIC] ch=%s RMS: %.0f | peak: %u | Noise Floor: %.0f | Threshold: %.0f | SNR: %.2f | pk/mean: %.2f\n",
+                    micChannel ? "RIGHT" : "LEFT", sliceMean, sliceLoudest,
+                    voiceRoomLevel, speechLevel, snrOverRoom, peakOverMean);
+      Serial.printf("[VOICE] HELP: %.2f | NOISE: %.2f | (tabang ignored=%.2f)\n",
+                    helpScore, noiseScore, tabangScore);
+      Serial.printf("[VOICE] Speech Gate: %s | HELP Gate: %s\n",
+                    (speechHeard || softSpeech) ? "PASS" : "FAIL",
+                    helpHit ? "PASS" : "FAIL");
+    } else {
+      Serial.printf("[VOICE] Detected audio — HELP: %.2f | NOISE: %.2f | speech=%s help=%s\n",
+                    helpScore, noiseScore,
+                    (speechHeard || softSpeech) ? "PASS" : "FAIL",
+                    helpHit ? "PASS" : "FAIL");
+    }
+  }
+
+  if (voiceActivity && (millis() - lastHeardLog > VOICE_HEARD_LOG_MS)) {
+    lastHeardLog = millis();
+    if (!micDiagEnabled) {
+      Serial.printf("[VOICE] Heard voice (lvl %u mean %.0f floor %.0f): help=%.2f Noise=%.2f\n",
+                    sliceLoudest, sliceMean, voiceRoomLevel,
+                    helpScore, noiseScore);
+    }
+  }
+
+  // Exact reject reason (rate-limited) — HELP-focused.
+  if (millis() - lastRejectLog > 2500) {
+    if (sawUnknownLabel && topLabel != nullptr &&
+        !labelEqualsExact(topLabel, "help") &&
+        !labelEqualsExact(topLabel, "Tabang") &&
+        !labelEqualsExact(topLabel, "Noise")) {
+      lastRejectLog = millis();
+      Serial.printf("[VOICE] Rejected: invalid keyword label '%s'.\n", topLabel);
+    } else if (helpClassOk && !(helpStrong || softSpeech || speechHeard)) {
+      lastRejectLog = millis();
+      Serial.printf("[VOICE] Rejected: HELP without speech energy (lvl %u mean %.0f floor %.0f need %.0f).\n",
+                    sliceLoudest, sliceMean, voiceRoomLevel, speechLevel);
+    } else if (helpScore >= 0.45f && !helpClassOk) {
+      lastRejectLog = millis();
+      if (!helpIsTop) {
+        Serial.printf("[VOICE] Rejected: not HELP (top=%s help=%.2f Noise=%.2f).\n",
+                      topLabel != nullptr ? topLabel : "?", helpScore, noiseScore);
+      } else if (helpScore < noiseScore + VOICE_KEYWORD_MARGIN) {
+        Serial.printf("[VOICE] Rejected: HELP did not beat Noise (help=%.2f Noise=%.2f).\n",
+                      helpScore, noiseScore);
+      } else if (helpScore < tabangScore + VOICE_LABEL_MARGIN) {
+        Serial.printf("[VOICE] Rejected: unclear vs Tabang class (help=%.2f Tabang=%.2f) — need clearer HELP.\n",
+                      helpScore, tabangScore);
+      } else {
+        Serial.printf("[VOICE] Rejected: HELP not confident enough (help=%.2f Noise=%.2f).\n",
+                      helpScore, noiseScore);
+      }
+    }
+  }
+
+  if (helpHit && !helpInstant && voiceHelpStreak < VOICE_HITS_REQUIRED &&
+      (millis() - lastWaitLog > 1500)) {
+    lastWaitLog = millis();
+    Serial.printf("[VOICE] Waiting for HELP confirm... (%u/%u in last 3 slices)\n",
+                  (unsigned)voiceHelpStreak,
+                  (unsigned)VOICE_HITS_REQUIRED);
   }
 
   const bool helpConfirmed =
-      helpHit &&
-      (helpScore >= HELP_SCORE_INSTANT || __builtin_popcount(voiceHelpHits) >= VOICE_HITS_REQUIRED);
-  const bool tabangConfirmed =
-      tabangHit &&
-      (tabangScore >= TABANG_SCORE_INSTANT || __builtin_popcount(voiceTabangHits) >= VOICE_HITS_REQUIRED);
+      helpInstant || (helpHit && voiceHelpStreak >= VOICE_HITS_REQUIRED);
 
-  // Fallback for defense demo if the Noise-heavy model never rises: shout HELP (or TABANG)
-  // three clear times within ~4 s (three speech onsets). Still sends the same SOS path.
-  static bool prevSpeechHeard = false;
-  static uint8_t distressBursts = 0;
-  static unsigned long distressWindowMs = 0;
-  const bool strongBurst =
-      speechHeard && !prevSpeechHeard &&
-      loudBlocks >= 5 &&
-      (float)sliceLoudest >= voiceRoomLevel * 2.2f;
-  if (strongBurst) {
-    unsigned long now = millis();
-    if (distressBursts == 0 || (now - distressWindowMs) > 4000) {
-      distressBursts = 1;
-      distressWindowMs = now;
-    } else {
-      distressBursts++;
-    }
-    Serial.printf("[VOICE] Distress burst %u/3 (say HELP or TABANG clearly, 3 times)\n",
-                  distressBursts);
-  }
-  if (!speechHeard) {
-    // keep window alive across short gaps; reset only after long silence
-    if (distressBursts > 0 && (millis() - distressWindowMs) > 4500) {
-      distressBursts = 0;
-    }
-  }
-  prevSpeechHeard = speechHeard;
-  const bool distressConfirmed = (distressBursts >= 3);
-
-  if (!helpConfirmed && !tabangConfirmed && !distressConfirmed) {
+  if (!helpConfirmed) {
     return false;
   }
 
-  if (tabangConfirmed) {
-    lastVoiceKeyword = "TABANG";
-  } else if (helpConfirmed) {
-    lastVoiceKeyword = "HELP";
-  } else {
-    lastVoiceKeyword = "HELP"; // 3x shout pattern counts as HELP distress
+  // Block auto re-fire while post-SOS lockout / re-arm grace is active.
+  if (!voiceDetectorArmed || millis() < voiceRearmGraceUntilMs) {
+    voiceHelpStreak = 0;
+    voiceTabangStreak = 0;
+    voiceHelpHitBits = 0;
+    voiceTabangHitBits = 0;
+    static unsigned long lastCdNote = 0;
+    if (millis() - lastCdNote > 4000) {
+      lastCdNote = millis();
+      unsigned long leftMs = 0;
+      if (!voiceDetectorArmed && lastVoiceTriggerTime > 0) {
+        unsigned long elapsed = millis() - lastVoiceTriggerTime;
+        if (elapsed < VOICE_COOLDOWN_MS) leftMs = VOICE_COOLDOWN_MS - elapsed;
+      }
+      if (millis() < voiceRearmGraceUntilMs) {
+        Serial.println("[VOICE] Heard HELP — waiting re-arm grace (say HELP again after grace).");
+      } else {
+        Serial.printf("[VOICE] Heard HELP — cooldown (%lu s left, then ~3 s quiet).\n",
+                      (leftMs + 999UL) / 1000UL);
+      }
+    }
+    return false;
   }
-  voiceHelpHits = 0;
-  voiceTabangHits = 0;
-  distressBursts = 0;
-  Serial.printf("[VOICE] Locked %s (help=%.2f Tabang=%.2f Noise=%.2f)%s\n",
-                lastVoiceKeyword.c_str(), helpScore, tabangScore, noiseScore,
-                distressConfirmed && !helpConfirmed && !tabangConfirmed ? " [3x burst]" : "");
+
+  lastVoiceKeyword = "HELP";
+  voiceHelpStreak = 0;
+  voiceTabangStreak = 0;
+  voiceHelpHitBits = 0;
+  voiceTabangHitBits = 0;
+  voiceQuietStreak = 0;
+  Serial.println("[VOICE] Exact Keyword: HELP");
+  Serial.println("[VOICE] Emergency Trigger: voice_help");
+  Serial.printf("[VOICE] SOS triggered: HELP (help=%.2f Noise=%.2f %s)\n",
+                helpScore, noiseScore,
+                helpInstant ? "instant" : "2-of-3");
   return true;
 }
 
@@ -2847,58 +3451,61 @@ bool checkVoiceHelpTrigger() {
 void triggerEmergencyAlertProcess(const String& triggerSource) {
   Serial.printf("\n[ALERT] Triggered by: %s\n", triggerSource.c_str());
 
+  // MUST stop I2S on GPIO25/33 before any AT/LBS/HTTP/SMS or responses stay blank.
   pauseMicrophoneForAlert();
   lastSmsSubmissionStatus = "none";
 
+  // Fast modem wake (few AT pings only).
+  String atResp;
+  bool modemOk = false;
+  for (int i = 0; i < 3; i++) {
+    if (sendATCommand("AT", atResp, 500)) { modemOk = true; break; }
+    delay(80);
+  }
+  if (!modemOk) {
+    Serial.println("[ALERT] Modem UART weak — trying SMS anyway.");
+  }
+
   double lat = 0.0;
   double lon = 0.0;
-  bool hasGPS = getGPSLocation(lat, lon);
+  getGPSLocation(lat, lon);
 
-  if (!hasGPS) {
-    if (globalCurrentLat != 0.0 && globalCurrentLon != 0.0) {
-      lat = globalCurrentLat;
-      lon = globalCurrentLon;
-    } else if (!queryA7670CellularLBS(lat, lon)) {
-      delay(1000);
-      queryA7670InternalGNSS(lat, lon);
-    }
+  // Never block SMS on Firestore HTTP during emergency.
+  if (dynamicParentPhone.length() == 0 && dynamicGuardianPhonesCsv.length() == 0) {
+    Serial.println("[ALERT] Using fallback guardian numbers (no Firestore wait).");
   }
 
-  fetchDeviceConfig();
-  if (lat == 0.0 && lon == 0.0 &&
-      globalCurrentLat != 0.0 && globalCurrentLon != 0.0) {
-    lat = globalCurrentLat;
-    lon = globalCurrentLon;
-  }
+  Serial.printf("[ALERT] Coordinates: %.6f, %.6f (%s)\n",
+                lat, lon, globalLocationSource.c_str());
 
-  Serial.printf("[ALERT] Coordinates: %.6f, %.6f\n", lat, lon);
+  pendingEmergencySMSCoordinateUpdate = (lat == 0.0 || lon == 0.0);
+  if (pendingEmergencySMSCoordinateUpdate) pendingUpdateTriggerType = triggerSource;
+
+  // 1) SMS ASAP
+  unsigned long t0 = millis();
+  bool smsSent = sendSMSAlert(lat, lon, triggerSource);
+  Serial.printf("[ALERT] SMS %s in %lu ms\n", smsSent ? "OK" : "FAIL", millis() - t0);
+
+  delay(100);
+  flushModemBuffer();
+
+  // 2) Cloud after SMS (does not delay guardian phones)
   if (lat != 0.0 && lon != 0.0) {
     syncDeviceCoordinatesToFirestore(lat, lon);
   }
-
-  if (lat == 0.0 || lon == 0.0) {
-    pendingEmergencySMSCoordinateUpdate = true;
-    pendingUpdateTriggerType = triggerSource;
-  } else {
-    pendingEmergencySMSCoordinateUpdate = false;
-  }
-
-  bool smsSent = sendSMSAlert(lat, lon, triggerSource);
-  Serial.println(smsSent ? "[ALERT] SMS submitted." : "[ALERT] SMS failed.");
-
-  delay(1500);
-  flushModemBuffer();
-
   bool firebaseSent = triggerFirebaseAlert(lat, lon, triggerSource);
   Serial.println(firebaseSent ? "[ALERT] Firebase uploaded." : "[ALERT] Firebase failed.");
 
-  // Cooldown starts now, not when the keyword was first seen. SMS+HTTP can take
-  // longer than VOICE_COOLDOWN_MS and was immediately re-triggering HELP.
+  // Lock out voice SOS until cooldown + quiet. Starts AFTER SMS/Firebase finish.
   lastVoiceTriggerTime = millis();
   voiceDetectorArmed = false;
   voiceKeywordCurrentlyActive = false;
   voiceSliceWasQuiet = true;
+  voiceQuietStreak = 0;
+  voiceRearmGraceUntilMs = 0;
   recoverMicrophoneListening();
-  Serial.println("[VOICE] Mic restarted. Cooldown + quiet audio required before the next SOS.");
+  Serial.printf("[VOICE] Mic restarted. Next voice SOS locked for %lu s, then ~3 s quiet.\n",
+                VOICE_COOLDOWN_MS / 1000UL);
+  Serial.println("[VOICE] After unlock: say HELP clearly, close to the mic.");
 }
 

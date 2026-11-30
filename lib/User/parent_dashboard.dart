@@ -230,12 +230,35 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       }
     }
 
-    if (rawAlertPoint != null) return rawAlertPoint;
-    if (_childDeviceCoordinates != null &&
-        !_isDefaultManila(_childDeviceCoordinates)) {
-      return _childDeviceCoordinates;
+    final locationSource =
+        (data['locationSource'] ?? '').toString().toLowerCase();
+    final triggeredBy = (data['triggeredBy'] ?? '').toString().toLowerCase();
+    final alertStudentUid =
+        (data['studentUid'] ?? data['uid'] ?? '').toString().trim();
+    final isThisChild = alertStudentUid.isEmpty ||
+        alertStudentUid == _childUid ||
+        alertStudentUid == 'safewalk_device_001';
+    final phonePoint = isThisChild ? _childDeviceCoordinates : null;
+    final phoneValid =
+        phonePoint != null && !_isDefaultManila(phonePoint);
+
+    // Approximate cell-tower (LBS) pins are often wrong — prefer the child's
+    // live phone GPS when we have it for this student.
+    final isApproximateDeviceFix = locationSource == 'device_lbs' ||
+        locationSource == 'last_known' ||
+        (triggeredBy == 'iot_device' && locationSource != 'device_gps');
+    if (isApproximateDeviceFix && phoneValid) {
+      return phonePoint;
     }
-    return candidates.isNotEmpty ? candidates.first : _childDeviceCoordinates;
+    if (locationSource.startsWith('phone_gps') && rawAlertPoint != null) {
+      return rawAlertPoint;
+    }
+    if (rawAlertPoint != null && locationSource == 'device_gps') {
+      return rawAlertPoint;
+    }
+    if (phoneValid) return phonePoint;
+    if (rawAlertPoint != null) return rawAlertPoint;
+    return candidates.isNotEmpty ? candidates.first : phonePoint;
   }
 
   Future<Uint8List> _buildSosMarkerBytes({
@@ -442,6 +465,15 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     return map;
   }
 
+  bool _looksLikeDeviceLabel(String name) {
+    final n = name.trim().toLowerCase();
+    return n.isEmpty ||
+        n.contains('lilygo') ||
+        n.contains('tracker') ||
+        n == 'safewalk_device_001' ||
+        n.startsWith('emergency device');
+  }
+
   String _resolveStudentNameFromAlert(
     Map<String, dynamic> data, {
     required Map<String, String> linkedNameByUid,
@@ -449,20 +481,33 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     final explicit = (data['fullName'] ?? data['studentName'] ?? '')
         .toString()
         .trim();
-    if (explicit.isNotEmpty) return explicit;
-
     final uid = (data['uid'] ?? data['studentUid'] ?? '').toString().trim();
-    if (uid.isEmpty) return _childName;
+    final deviceId = (data['deviceId'] ?? '').toString().trim();
 
-    // Search in _linkedStudents for a child matching uid or deviceId
+    // Prefer linked child name over firmware device labels like "LilyGo Tracker 001".
     for (final child in _linkedStudents) {
-      if (child.uid == uid ||
-          (child.deviceId.isNotEmpty && child.deviceId == uid)) {
-        return child.name;
+      if ((uid.isNotEmpty && child.uid == uid) ||
+          (deviceId.isNotEmpty &&
+              child.deviceId.isNotEmpty &&
+              child.deviceId == deviceId) ||
+          (uid.isNotEmpty &&
+              child.deviceId.isNotEmpty &&
+              child.deviceId == uid)) {
+        if (child.name.trim().isNotEmpty) return child.name;
       }
     }
-
-    return linkedNameByUid[uid] ?? _childName;
+    if (uid.isNotEmpty &&
+        linkedNameByUid[uid] != null &&
+        linkedNameByUid[uid]!.trim().isNotEmpty) {
+      return linkedNameByUid[uid]!;
+    }
+    if (explicit.isNotEmpty && !_looksLikeDeviceLabel(explicit)) {
+      return explicit;
+    }
+    if (_childName.trim().isNotEmpty && !_looksLikeDeviceLabel(_childName)) {
+      return _childName;
+    }
+    return explicit.isNotEmpty ? explicit : 'Student';
   }
 
   Future<void> _switchActiveChild(String childUid) async {
@@ -959,16 +1004,26 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     final studentValid =
         studentCoords != null && !_isDefaultManila(studentCoords);
 
+    // Prefer the student's phone GPS over LilyGo/tracker coords. Device LBS
+    // often snaps to a cell tower (e.g. police station) and looks "wrong".
     LatLng? bestCoords;
     bool useStudentSource = false;
-    if (deviceValid) {
-      bestCoords = deviceCoords;
-    } else if (studentValid) {
+    final deviceId = (deviceData?['deviceId'] ?? deviceDocId ?? '').toString();
+    final isDemoDevice = deviceId.trim().toLowerCase() == 'safewalk_device_001' ||
+        (deviceData?['deviceName'] ?? '')
+            .toString()
+            .toLowerCase()
+            .contains('lilygo tracker 001');
+    if (studentValid) {
       bestCoords = studentCoords;
       useStudentSource = true;
+    } else if (deviceValid && !isDemoDevice) {
+      bestCoords = deviceCoords;
+    } else if (deviceValid) {
+      bestCoords = deviceCoords;
     } else {
-      bestCoords = deviceCoords ?? studentCoords;
-      useStudentSource = deviceCoords == null && studentCoords != null;
+      bestCoords = studentCoords ?? deviceCoords;
+      useStudentSource = studentCoords != null;
     }
 
     final prevCoords = _childDeviceCoordinates;
@@ -1160,18 +1215,30 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       return (id: snap.docs.first.id, data: snap.docs.first.data());
     }
 
-    if (childDeviceId.isNotEmpty) {
+    bool isDemoDevice(String id, [Map<String, dynamic>? data]) {
+      final cleaned = id.trim().toLowerCase();
+      final name = (data?['deviceName'] ?? '').toString().toLowerCase();
+      return cleaned == 'safewalk_device_001' ||
+          name.contains('lilygo tracker 001');
+    }
+
+    if (childDeviceId.isNotEmpty &&
+        childDeviceId.trim().toLowerCase() != 'safewalk_device_001') {
       final byField = await firstOf(
         _firestore
             .collection('devices')
             .where('deviceId', isEqualTo: childDeviceId),
       );
-      if (byField != null) return byField;
+      if (byField != null && !isDemoDevice(byField.id, byField.data)) {
+        return byField;
+      }
       final direct = await _firestore
           .collection('devices')
           .doc(childDeviceId)
           .get();
-      if (direct.exists && direct.data() != null) {
+      if (direct.exists &&
+          direct.data() != null &&
+          !isDemoDevice(direct.id, direct.data())) {
         return (id: direct.id, data: direct.data()!);
       }
     }
@@ -1182,7 +1249,9 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             .collection('devices')
             .where('studentUid', isEqualTo: childUid),
       );
-      if (byStudent != null) return byStudent;
+      if (byStudent != null && !isDemoDevice(byStudent.id, byStudent.data)) {
+        return byStudent;
+      }
     }
 
     final normalizedPhone = _normalizePhoneForLookup(rawPhone);
@@ -1203,23 +1272,8 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       if (byNorm != null) return byNorm;
     }
 
-    final parentUid = _parentUid.trim().isNotEmpty
-        ? _parentUid.trim()
-        : (FirebaseAuth.instance.currentUser?.uid ?? '');
-    if (parentUid.isNotEmpty) {
-      final byParent = await firstOf(
-        _firestore.collection('devices').where('parentUid', isEqualTo: parentUid),
-      );
-      if (byParent != null) return byParent;
-    }
-
-    final fallback = await _firestore
-        .collection('devices')
-        .doc('safewalk_device_001')
-        .get();
-    if (fallback.exists && fallback.data() != null) {
-      return (id: fallback.id, data: fallback.data()!);
-    }
+    // Do not match by parentUid alone or the shared LilyGo tracker — that
+    // attaches one device's (often LBS) coordinates to the wrong child.
     return null;
   }
 
@@ -5222,16 +5276,7 @@ class _StudentStatusCard extends StatelessWidget {
                   }
                 }
               }
-              if (matched == null) {
-                for (final doc in docs) {
-                  if (doc.id == 'safewalk_device_001' ||
-                      (doc.data()['deviceId'] ?? '').toString() ==
-                          'safewalk_device_001') {
-                    matched = doc;
-                    break;
-                  }
-                }
-              }
+              // Never attach the shared LilyGo demo tracker to every child.
               deviceData = matched?.data();
             }
 

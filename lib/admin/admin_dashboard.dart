@@ -652,41 +652,48 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
     final deviceValid = devicePoint != null && !_isDefaultManila(devicePoint);
     final studentValid =
         studentPoint != null && !_isDefaultManila(studentPoint);
+    final alertValid =
+        directAlertPoint != null && !_isDefaultManila(directAlertPoint);
 
-    if (deviceValid) {
-      bestFallback = devicePoint;
-    } else if (studentValid) {
+    if (studentValid) {
       bestFallback = studentPoint;
+    } else if (deviceValid) {
+      bestFallback = devicePoint;
     } else {
-      bestFallback = devicePoint ?? studentPoint;
+      bestFallback = studentPoint ?? devicePoint;
     }
 
-    if (bestFallback == null) {
-      for (final dev in _devicesById.values) {
-        final candidate = _extractDirectCoordinatesFromMap(dev);
-        if (candidate != null && !_isDefaultManila(candidate)) {
-          bestFallback = candidate;
-          break;
-        }
-      }
+    final locationSource =
+        (data['locationSource'] ?? '').toString().toLowerCase();
+    final triggeredBy = (data['triggeredBy'] ?? '').toString().toLowerCase();
+    final preferPhoneAlert = locationSource.startsWith('phone_gps') ||
+        triggeredBy == 'student_dashboard';
+    final preferDeviceAlert = locationSource == 'device_gps' ||
+        triggeredBy == 'iot_device';
+
+    // Phone SOS must keep the alert's phone GPS. Only IoT/device alerts follow
+    // the tracker pin. Never steal coordinates from an unrelated device.
+    final LatLng? resolved;
+    if (preferPhoneAlert && alertValid) {
+      resolved = directAlertPoint;
+    } else if (preferDeviceAlert && deviceValid) {
+      resolved = devicePoint;
+    } else if (alertValid) {
+      resolved = directAlertPoint;
+    } else if (preferDeviceAlert && studentValid) {
+      resolved = studentPoint;
+    } else {
+      resolved = bestFallback ?? directAlertPoint;
     }
 
-    // Live device coordinates move the existing pin. The alert document
-    // keeps the status and is only used when the tracker has no fix yet.
-    final LatLng? resolved = deviceValid
-        ? devicePoint
-        : ((directAlertPoint != null && !_isDefaultManila(directAlertPoint))
-            ? directAlertPoint
-            : (bestFallback ?? directAlertPoint));
-
+    // Only backfill empty/invalid alert coords — never overwrite a phone GPS pin
+    // with a tracker or student profile coordinate.
     if (alertId != null &&
         alertId.isNotEmpty &&
         !_clearedAdminAlertIds.contains(alertId) &&
         resolved != null &&
         !_isDefaultManila(resolved) &&
-        (directAlertPoint == null ||
-            _isDefaultManila(directAlertPoint) ||
-            !_isSamePoint(directAlertPoint, resolved)) &&
+        !alertValid &&
         !_backfilledAdminAlertIds.contains(alertId)) {
       _backfilledAdminAlertIds.add(alertId);
       final label = _formatCoordinateValue(resolved);

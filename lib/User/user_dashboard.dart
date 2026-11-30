@@ -12,6 +12,7 @@ import 'package:google_maps_flutter/google_maps_flutter.dart';
 
 import '../auth/auth_service.dart';
 import '../login_dashboard/login_page.dart';
+import '../models/guardian_contact.dart';
 import '../services/guardian_service.dart';
 import '../utils/google_maps_web_guard.dart';
 import 'guardian_contacts_panel.dart';
@@ -57,6 +58,11 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
   String _deviceStatus = 'offline';
   LatLng? _deviceCoordinates;
   bool _isDetectingLocation = false;
+  bool _isSendingSos = false;
+  /// Fresh phone GPS used for SOS (never replaced by linked tracker coords).
+  LatLng? _phoneGpsCoordinates;
+  double _phoneGpsAccuracyMeters = 9999;
+  int _phoneGpsUpdatedAtMs = 0;
   StreamSubscription<Position>? _positionStreamSub;
   StreamSubscription<dynamic>? _linkedDeviceStreamSub;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _incomingAlertsSub;
@@ -394,14 +400,23 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
     LatLng? coordinate;
     if (isOpen && !isFalseAlarm && !isResolved && !isCleared) {
       final rawAlertCoord = _extractAlertCoordinates(latest);
-      final hasValidDeviceCoord =
-          _deviceCoordinates != null && !_isDefaultManila(_deviceCoordinates);
-      if (hasValidDeviceCoord) {
-        coordinate = _deviceCoordinates;
+      final locationSource =
+          (latest['locationSource'] ?? '').toString().toLowerCase();
+      final preferPhone =
+          locationSource.startsWith('phone_gps') ||
+          (latest['triggeredBy'] ?? '').toString() == 'student_dashboard';
+      final phonePoint = _bestDisplayCoordinates;
+
+      if (preferPhone &&
+          rawAlertCoord != null &&
+          !_isDefaultManila(rawAlertCoord)) {
+        coordinate = rawAlertCoord;
+      } else if (phonePoint != null && !_isDefaultManila(phonePoint)) {
+        coordinate = phonePoint;
       } else if (rawAlertCoord != null && !_isDefaultManila(rawAlertCoord)) {
         coordinate = rawAlertCoord;
       } else {
-        coordinate = rawAlertCoord ?? _deviceCoordinates;
+        coordinate = rawAlertCoord ?? phonePoint;
       }
 
       if (coordinate != null &&
@@ -432,13 +447,40 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
     );
   }
 
-  LatLng get _mapCenter => _deviceCoordinates ?? _defaultMapCenter;
+  LatLng get _mapCenter => _bestDisplayCoordinates ?? _defaultMapCenter;
 
-  bool get _hasLinkedHardwareDevice =>
-      _linkedDeviceId.trim().isNotEmpty &&
-      _linkedDeviceId.trim() != 'Not linked';
+  /// Demo/default tracker IDs must never override the student's phone GPS.
+  bool _isDemoOrPlaceholderDevice(String id) {
+    final cleaned = id.trim().toLowerCase();
+    return cleaned.isEmpty ||
+        cleaned == 'not linked' ||
+        cleaned == 'safewalk_device_001' ||
+        cleaned.startsWith('device gps');
+  }
 
-  bool get _hasDeviceCoordinates => _deviceCoordinates != null;
+  bool get _hasLinkedHardwareDevice {
+    final id = _linkedDeviceId.trim();
+    return !_isDemoOrPlaceholderDevice(id);
+  }
+
+  /// Prefer fresh phone GPS for the student's own map pin.
+  LatLng? get _bestDisplayCoordinates {
+    if (_phoneGpsCoordinates != null &&
+        !_isDefaultManila(_phoneGpsCoordinates) &&
+        _phoneGpsAccuracyMeters <= 150) {
+      final age =
+          DateTime.now().millisecondsSinceEpoch - _phoneGpsUpdatedAtMs;
+      if (age >= 0 && age <= 180000) {
+        return _phoneGpsCoordinates;
+      }
+    }
+    if (_deviceCoordinates != null && !_isDefaultManila(_deviceCoordinates)) {
+      return _deviceCoordinates;
+    }
+    return _phoneGpsCoordinates ?? _deviceCoordinates;
+  }
+
+  bool get _hasDeviceCoordinates => _bestDisplayCoordinates != null;
 
   String get _mapCoordinateLabel {
     return _formatCoordinateLabel(_deviceCoordinates);
@@ -928,6 +970,9 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
       }
       await _loadPendingInvitations();
       _subscribeToIncomingAlerts();
+      // Always warm phone GPS so the map/SOS use this phone, not a demo tracker.
+      _startLiveLocationTracking();
+      unawaited(_primePhoneGpsCache());
     } catch (e) {
       _showActionSnack('Failed to load dashboard data: $e', isError: true);
     } finally {
@@ -935,7 +980,55 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
     }
   }
 
+  Future<void> _primePhoneGpsCache() async {
+    try {
+      final permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        await Geolocator.requestPermission();
+      }
+      final granted = await Geolocator.checkPermission();
+      if (granted == LocationPermission.denied ||
+          granted == LocationPermission.deniedForever) {
+        return;
+      }
+      try {
+        final lastKnown = await Geolocator.getLastKnownPosition();
+        if (lastKnown != null) _cachePhoneGps(lastKnown);
+      } catch (_) {}
+      final position = await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.best,
+        timeLimit: const Duration(seconds: 10),
+      );
+      _cachePhoneGps(position, applyToMap: true);
+      if (mounted &&
+          _phoneGpsCoordinates != null &&
+          !_isDefaultManila(_phoneGpsCoordinates)) {
+        _focusRouteMapOnPoint(_phoneGpsCoordinates!, zoom: 18, force: true);
+      }
+    } catch (e) {
+      debugPrint('Prime phone GPS failed: $e');
+    }
+  }
+
   void _applyDeviceDocData(String fallbackId, Map<String, dynamic> data) {
+    final deviceId = (data['deviceId'] ?? fallbackId).toString();
+    // Never let the shared demo tracker move this student's pin.
+    if (_isDemoOrPlaceholderDevice(deviceId) ||
+        _isDemoOrPlaceholderDevice(fallbackId)) {
+      if (!mounted) return;
+      setState(() {
+        _deviceId = 'Not linked';
+        _deviceName = 'No linked device';
+        _deviceStatus = 'offline';
+        if (_linkedDeviceId == deviceId ||
+            _linkedDeviceId == fallbackId ||
+            _linkedDeviceId == 'safewalk_device_001') {
+          _linkedDeviceId = '';
+        }
+      });
+      return;
+    }
+
     final parsedCoords = _extractDeviceCoordinates(data);
     final locationField = data['location'];
     final resolvedLocation = (parsedCoords != null && !_isDefaultManila(parsedCoords))
@@ -946,11 +1039,17 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
 
     if (!mounted) return;
     final prevCoords = _deviceCoordinates;
+    final phoneOwnsPin = _isFreshPhoneGps(
+      maxAgeMs: 180000,
+      maxAccuracyMeters: 150,
+    );
     setState(() {
-      _deviceId = (data['deviceId'] ?? fallbackId).toString();
+      _deviceId = deviceId;
       _deviceName = (data['deviceName'] ?? 'Emergency Device').toString();
       _deviceStatus = (data['status'] ?? 'active').toString().toLowerCase();
-      if (parsedCoords != null &&
+      // Tracker coords only move the pin when we do not already have live phone GPS.
+      if (!phoneOwnsPin &&
+          parsedCoords != null &&
           (!_isDefaultManila(parsedCoords) || _deviceCoordinates == null)) {
         _deviceCoordinates = parsedCoords;
         _deviceLocation = resolvedLocation;
@@ -964,7 +1063,8 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
       }
     });
 
-    if (_deviceCoordinates != null &&
+    if (!phoneOwnsPin &&
+        _deviceCoordinates != null &&
         (prevCoords == null || !_isSamePoint(prevCoords, _deviceCoordinates!))) {
       _focusRouteMapOnPoint(_deviceCoordinates!, zoom: 18, force: true);
     }
@@ -1002,6 +1102,28 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
   Future<void> _loadLinkedDevice() async {
     final currentUid = FirebaseAuth.instance.currentUser?.uid ?? '';
     var targetId = _linkedDeviceId.trim();
+
+    // Clear a bad demo-device link saved on the student profile earlier.
+    if (_isDemoOrPlaceholderDevice(targetId) &&
+        targetId.isNotEmpty &&
+        targetId != 'Not linked') {
+      targetId = '';
+      if (mounted) {
+        setState(() {
+          _linkedDeviceId = '';
+          _deviceId = 'Not linked';
+          _deviceName = 'No linked device';
+          _deviceStatus = 'offline';
+        });
+      }
+      if (currentUid.isNotEmpty) {
+        _firestore
+            .collection('users')
+            .doc(currentUid)
+            .set({'linkedDeviceId': FieldValue.delete()}, SetOptions(merge: true))
+            .catchError((_) {});
+      }
+    }
 
     if (targetId.isEmpty || targetId == 'Not linked') {
       String resolvedDeviceId = '';
@@ -1045,20 +1167,12 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
         }
       }
 
-      if (resolvedDeviceId.isEmpty) {
-        final defaultHw = await _firestore
-            .collection('devices')
-            .doc('safewalk_device_001')
-            .get();
-        if (defaultHw.exists && defaultHw.data() != null) {
-          resolvedDocId = defaultHw.id;
-          resolvedData = defaultHw.data();
-          resolvedDeviceId =
-              (resolvedData!['deviceId'] ?? defaultHw.id).toString();
-        }
-      }
+      // Do NOT auto-link every student to safewalk_device_001 — that demo
+      // tracker has its own coordinates and was causing wrong map pins.
 
-      if (resolvedDeviceId.isNotEmpty && resolvedData != null) {
+      if (resolvedDeviceId.isNotEmpty &&
+          resolvedData != null &&
+          !_isDemoOrPlaceholderDevice(resolvedDeviceId)) {
         targetId = resolvedDeviceId;
         if (mounted) {
           setState(() {
@@ -1470,19 +1584,18 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
       }
 
       Position? position;
-      // 1. Try best navigation GPS accuracy first
+      // Prefer a quicker high-accuracy fix, then tighten if needed.
       try {
         position = await Geolocator.getCurrentPosition(
-          desiredAccuracy: LocationAccuracy.bestForNavigation,
-          timeLimit: const Duration(seconds: 15),
+          desiredAccuracy: LocationAccuracy.best,
+          timeLimit: const Duration(seconds: 8),
         );
       } catch (e1) {
-        debugPrint('Best navigation location attempt: $e1. Trying high accuracy...');
-        // 2. Fallback to high accuracy
+        debugPrint('Best location attempt: $e1. Trying high accuracy...');
         try {
           position = await Geolocator.getCurrentPosition(
             desiredAccuracy: LocationAccuracy.high,
-            timeLimit: const Duration(seconds: 10),
+            timeLimit: const Duration(seconds: 5),
           );
         } catch (e2) {
           debugPrint('High accuracy location attempt: $e2. Trying last known...');
@@ -1501,47 +1614,24 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
         }
       }
 
+      _cachePhoneGps(position);
+
       final accuracyMeters = position.accuracy;
       final isCoarseIpEstimate = accuracyMeters > 150;
-      if (isCoarseIpEstimate) {
-        await _loadLinkedDevice();
-        if (_deviceCoordinates != null &&
-            !_isDefaultManila(_deviceCoordinates)) {
-          if (autoCenter) {
-            _focusRouteMapOnPoint(_deviceCoordinates!, zoom: 18, force: true);
-          }
-          if (showFeedback) {
-            _showActionSnack(
-              'Centered on your linked device location (${_formatCoordinateLabel(_deviceCoordinates)}). Drag the red pin or tap the map to adjust.',
-            );
-          }
-          return _deviceCoordinates;
-        }
-      }
-
       final exactPoint = LatLng(position.latitude, position.longitude);
       final label =
           '${exactPoint.latitude.toStringAsFixed(6)}, ${exactPoint.longitude.toStringAsFixed(6)}';
 
-      if (_hasLinkedHardwareDevice &&
-          _deviceCoordinates != null &&
-          !_isDefaultManila(_deviceCoordinates)) {
-        if (updateFirestore) {
-          await _syncLocationToFirestore(exactPoint, label);
-        }
-        if (autoCenter) {
-          _focusRouteMapOnPoint(_deviceCoordinates!, zoom: 18, force: true);
-        }
-        return _deviceCoordinates;
-      }
-
+      // Always use the phone GPS fix for this student's pin. Linked trackers
+      // must not replace the live phone location (that caused wrong pins).
       if (!mounted) return exactPoint;
 
       setState(() {
         _deviceCoordinates = exactPoint;
         _deviceLocation = label;
         _lastLocalLocationUpdateMs = DateTime.now().millisecondsSinceEpoch;
-        if (_deviceId == 'Not linked') {
+        if (_deviceId == 'Not linked' ||
+            _isDemoOrPlaceholderDevice(_deviceId)) {
           _deviceId = 'Device GPS (Active)';
           _deviceName = 'This Device (Live GPS)';
           _deviceStatus = 'active';
@@ -1585,25 +1675,18 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
 
   Future<void> _setManualExactLocation(LatLng point) async {
     if (!_isValidLatLng(point.latitude, point.longitude)) return;
-    if (_hasLinkedHardwareDevice &&
-        _deviceCoordinates != null &&
-        !_isDefaultManila(_deviceCoordinates)) {
-      _focusRouteMapOnPoint(_deviceCoordinates!, zoom: 18, force: true);
-      if (mounted) {
-        _showActionSnack(
-          'Showing the exact location sent by the tracker.',
-        );
-      }
-      return;
-    }
     final label = _formatCoordinateLabel(point);
     if (!mounted) return;
     setState(() {
+      _phoneGpsCoordinates = point;
+      _phoneGpsAccuracyMeters = 5;
+      _phoneGpsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
       _deviceCoordinates = point;
       _deviceLocation = label;
       _nextMapFocusPoint = point;
       _lastLocalLocationUpdateMs = DateTime.now().millisecondsSinceEpoch;
-      if (_deviceId == 'Not linked') {
+      if (_deviceId == 'Not linked' ||
+          _isDemoOrPlaceholderDevice(_deviceId)) {
         _deviceId = 'Device GPS (Pinned)';
         _deviceName = 'Pinned Location';
         _deviceStatus = 'active';
@@ -1616,36 +1699,75 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
     }
   }
 
+  void _cachePhoneGps(Position position, {bool applyToMap = false}) {
+    if (!_isValidLatLng(position.latitude, position.longitude)) return;
+    final point = LatLng(position.latitude, position.longitude);
+    if (_isDefaultManila(point)) return;
+    // Prefer a tighter fix; ignore much-worse samples when we already have one.
+    if (_phoneGpsCoordinates != null &&
+        position.accuracy > _phoneGpsAccuracyMeters + 40 &&
+        position.accuracy > 80) {
+      return;
+    }
+    _phoneGpsCoordinates = point;
+    _phoneGpsAccuracyMeters = position.accuracy;
+    _phoneGpsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+
+    if (applyToMap && mounted && position.accuracy <= 120) {
+      final label =
+          '${point.latitude.toStringAsFixed(6)}, ${point.longitude.toStringAsFixed(6)}';
+      setState(() {
+        _deviceCoordinates = point;
+        _deviceLocation = label;
+        _lastLocalLocationUpdateMs = _phoneGpsUpdatedAtMs;
+      });
+    }
+  }
+
+  bool _isFreshPhoneGps({
+    int maxAgeMs = 60000,
+    double maxAccuracyMeters = 80,
+  }) {
+    if (_phoneGpsCoordinates == null) return false;
+    if (_isDefaultManila(_phoneGpsCoordinates)) return false;
+    if (_phoneGpsAccuracyMeters > maxAccuracyMeters) return false;
+    final age = DateTime.now().millisecondsSinceEpoch - _phoneGpsUpdatedAtMs;
+    return age >= 0 && age <= maxAgeMs;
+  }
+
   void _startLiveLocationTracking() {
     _positionStreamSub?.cancel();
-    if (kIsWeb) return;
     try {
-      const locationSettings = LocationSettings(
-        accuracy: LocationAccuracy.bestForNavigation,
-        distanceFilter: 5,
-      );
+      final locationSettings = kIsWeb
+          ? const LocationSettings(
+              accuracy: LocationAccuracy.high,
+              distanceFilter: 5,
+            )
+          : const LocationSettings(
+              accuracy: LocationAccuracy.bestForNavigation,
+              distanceFilter: 5,
+            );
       _positionStreamSub = Geolocator.getPositionStream(
         locationSettings: locationSettings,
       ).listen(
         (Position position) {
           if (!mounted) return;
-          if (_hasLinkedHardwareDevice &&
-              _deviceCoordinates != null &&
-              !_isDefaultManila(_deviceCoordinates)) {
-            return;
-          }
-          if (position.accuracy > 100 &&
-              _deviceCoordinates != null &&
-              !_isDefaultManila(_deviceCoordinates)) {
-            return;
-          }
+          // Student map always follows this phone's GPS when the fix is usable.
+          // On web, browser/IP estimates are often >150m — still show them if
+          // we have nothing better, otherwise wait for a tighter fix.
           final point = LatLng(position.latitude, position.longitude);
+          if (_isDefaultManila(point)) return;
+          if (position.accuracy > 150) {
+            _cachePhoneGps(position);
+            if (_deviceCoordinates == null ||
+                _isDefaultManila(_deviceCoordinates)) {
+              _cachePhoneGps(position, applyToMap: true);
+            }
+            return;
+          }
+          _cachePhoneGps(position, applyToMap: true);
           final label =
               '${point.latitude.toStringAsFixed(6)}, ${point.longitude.toStringAsFixed(6)}';
-          setState(() {
-            _deviceCoordinates = point;
-            _deviceLocation = label;
-          });
           _syncLocationToFirestore(point, label);
         },
         onError: (e) {
@@ -1678,21 +1800,6 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
     }
   }
 
-  Future<LatLng?> _getCurrentPhoneLocation() async {
-    final point = await _detectDeviceExactLocation(
-      showFeedback: false,
-      updateFirestore: true,
-      autoCenter: false,
-    );
-    if (point == null) {
-      _showActionSnack(
-        'Could not get live GPS location. Using last known linked location.',
-        isError: true,
-      );
-    }
-    return point;
-  }
-
   Future<void> _notifyGuardians(
     String message, {
     required String alertId,
@@ -1720,16 +1827,195 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
     }
   }
 
+  /// Fast SOS GPS: prefer cached phone fix, then a short high-accuracy read.
+  /// Never falls back to Manila default or linked-tracker coords for phone SOS.
+  Future<({LatLng? point, String source, double accuracyMeters})>
+  _resolveSosPhoneLocation() async {
+    if (_isFreshPhoneGps(maxAgeMs: 45000, maxAccuracyMeters: 60)) {
+      return (
+        point: _phoneGpsCoordinates,
+        source: 'phone_gps_cache',
+        accuracyMeters: _phoneGpsAccuracyMeters,
+      );
+    }
+
+    try {
+      final permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        await Geolocator.requestPermission();
+      }
+      final granted = await Geolocator.checkPermission();
+      if (granted == LocationPermission.denied ||
+          granted == LocationPermission.deniedForever) {
+        return (
+          point: _bestNonDefaultKnownPoint(),
+          source: 'permission_denied_fallback',
+          accuracyMeters: 9999.0,
+        );
+      }
+
+      // Warm-start from last known while we request a fresh fix.
+      LatLng? lastKnownPoint;
+      double lastKnownAccuracy = 9999.0;
+      try {
+        final lastKnown = await Geolocator.getLastKnownPosition();
+        if (lastKnown != null &&
+            _isValidLatLng(lastKnown.latitude, lastKnown.longitude) &&
+            !_isDefaultManila(
+              LatLng(lastKnown.latitude, lastKnown.longitude),
+            ) &&
+            lastKnown.accuracy <= 100) {
+          final ageMs =
+              DateTime.now().millisecondsSinceEpoch -
+              lastKnown.timestamp.millisecondsSinceEpoch;
+          if (ageMs >= 0 && ageMs <= 120000) {
+            _cachePhoneGps(lastKnown);
+            lastKnownPoint = LatLng(lastKnown.latitude, lastKnown.longitude);
+            lastKnownAccuracy = lastKnown.accuracy;
+          }
+        }
+      } catch (_) {}
+
+      Position? position;
+      try {
+        position = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.best,
+          timeLimit: const Duration(seconds: 5),
+        );
+      } catch (e1) {
+        debugPrint('SOS best GPS timed out: $e1');
+        try {
+          position = await Geolocator.getCurrentPosition(
+            desiredAccuracy: LocationAccuracy.high,
+            timeLimit: const Duration(seconds: 3),
+          );
+        } catch (e2) {
+          debugPrint('SOS high GPS timed out: $e2');
+        }
+      }
+
+      if (position != null &&
+          _isValidLatLng(position.latitude, position.longitude) &&
+          !_isDefaultManila(LatLng(position.latitude, position.longitude))) {
+        _cachePhoneGps(position);
+        // If the fresh sample is coarse but we have a tighter recent fix, keep it.
+        if (position.accuracy > 120 &&
+            lastKnownPoint != null &&
+            lastKnownAccuracy <= 80) {
+          return (
+            point: lastKnownPoint,
+            source: 'phone_gps_last_known',
+            accuracyMeters: lastKnownAccuracy,
+          );
+        }
+        return (
+          point: LatLng(position.latitude, position.longitude),
+          source: 'phone_gps',
+          accuracyMeters: position.accuracy,
+        );
+      }
+
+      if (lastKnownPoint != null) {
+        return (
+          point: lastKnownPoint,
+          source: 'phone_gps_last_known',
+          accuracyMeters: lastKnownAccuracy,
+        );
+      }
+    } catch (e) {
+      debugPrint('SOS GPS resolve failed: $e');
+    }
+
+    if (_isFreshPhoneGps(maxAgeMs: 180000, maxAccuracyMeters: 150)) {
+      return (
+        point: _phoneGpsCoordinates,
+        source: 'phone_gps_cache_stale',
+        accuracyMeters: _phoneGpsAccuracyMeters,
+      );
+    }
+
+    return (
+      point: _bestNonDefaultKnownPoint(),
+      source: 'linked_fallback',
+      accuracyMeters: 9999.0,
+    );
+  }
+
+  LatLng? _bestNonDefaultKnownPoint() {
+    if (_phoneGpsCoordinates != null &&
+        !_isDefaultManila(_phoneGpsCoordinates)) {
+      return _phoneGpsCoordinates;
+    }
+    if (_deviceCoordinates != null && !_isDefaultManila(_deviceCoordinates)) {
+      return _deviceCoordinates;
+    }
+    final fromText = _coordinatesFromText(_deviceLocation);
+    if (fromText != null && !_isDefaultManila(fromText)) return fromText;
+    return null;
+  }
+
+  Future<void> _refineSosAlertLocation(String alertId) async {
+    if (alertId.isEmpty) return;
+    try {
+      Position position;
+      try {
+        position = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.bestForNavigation,
+          timeLimit: const Duration(seconds: 12),
+        );
+      } catch (_) {
+        position = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.best,
+          timeLimit: const Duration(seconds: 8),
+        );
+      }
+      if (!_isValidLatLng(position.latitude, position.longitude)) return;
+      if (position.accuracy > 80) return;
+      final point = LatLng(position.latitude, position.longitude);
+      if (_isDefaultManila(point)) return;
+      _cachePhoneGps(position);
+      final label = _formatCoordinateLabel(point);
+      final geo = GeoPoint(point.latitude, point.longitude);
+      await _firestore.collection('emergency_alerts').doc(alertId).set({
+        'coordinates': geo,
+        'location': label,
+        'latitude': point.latitude,
+        'longitude': point.longitude,
+        'locationSource': 'phone_gps_refined',
+        'gpsAccuracyMeters': position.accuracy,
+        'locationRefinedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+      unawaited(_syncLocationToFirestore(point, label));
+      if (!mounted) return;
+      setState(() {
+        _deviceCoordinates = point;
+        _deviceLocation = label;
+        _nextMapFocusPoint = point;
+      });
+    } catch (e) {
+      debugPrint('SOS location refine failed: $e');
+    }
+  }
+
   Future<void> _createSosAlert() async {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) {
       _showActionSnack('Please login again.', isError: true);
       return;
     }
+    if (_isSendingSos) return;
+    if (mounted) setState(() => _isSendingSos = true);
+
     try {
-      await _loadLinkedParent();
-      await _loadLinkedDevice();
-      final audience = await _guardianService.resolveAudience(user.uid);
+      // Resolve guardians + GPS together. Do not block SOS on parent/device reloads.
+      final results = await Future.wait<Object?>([
+        _guardianService.resolveAudience(user.uid),
+        _resolveSosPhoneLocation(),
+      ]);
+      final audience = results[0] as AlertAudience;
+      final sosLocation =
+          results[1] as ({LatLng? point, String source, double accuracyMeters});
+
       if (audience.isEmpty) {
         _showActionSnack(
           'Add a guardian in Profile, or accept a parent invitation, before sending SOS.',
@@ -1738,16 +2024,24 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
         return;
       }
 
-      final livePoint = await _getCurrentPhoneLocation();
-      final mapPoint =
-          livePoint ??
-          _deviceCoordinates ??
-          _coordinatesFromText(_deviceLocation) ??
-          _mapCenter;
-      final locationGeoPoint = GeoPoint(mapPoint.latitude, mapPoint.longitude);
-      final locationLabel = _formatCoordinateLabel(mapPoint);
+      final livePoint = sosLocation.point;
+      final usedLivePhoneGps = livePoint != null &&
+          (sosLocation.source.startsWith('phone_gps'));
+      if (livePoint == null) {
+        _showActionSnack(
+          'GPS still acquiring — SOS will update location as soon as a fix arrives.',
+        );
+      }
 
-      final alertRef = await _firestore.collection('emergency_alerts').add({
+      final mapPoint = livePoint;
+      final hasPoint = mapPoint != null;
+      final locationLabel =
+          hasPoint ? _formatCoordinateLabel(mapPoint) : 'GPS acquiring...';
+      final locationSource = hasPoint
+          ? (usedLivePhoneGps ? sosLocation.source : 'linked_fallback')
+          : 'pending_gps';
+
+      final alertPayload = <String, dynamic>{
         'uid': user.uid,
         'studentUid': user.uid,
         'deviceId': _linkedDeviceId,
@@ -1765,48 +2059,85 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
         'status': 'active',
         'message': 'SOS button pressed by $_fullName.',
         'location': locationLabel,
-        'coordinates': locationGeoPoint,
-        'latitude': mapPoint.latitude,
-        'longitude': mapPoint.longitude,
-        'locationSource': livePoint != null ? 'phone_gps' : 'linked_device',
+        'locationSource': locationSource,
+        'gpsAccuracyMeters': sosLocation.accuracyMeters,
         'triggeredBy': 'student_dashboard',
         'clientTimestamp': Timestamp.now(),
         'timestamp': FieldValue.serverTimestamp(),
         ..._guardianService.alertFields(audience),
-      });
-      final broadcast = await _guardianService.notifyAudience(
-        audience: audience,
-        message:
-            'EMERGENCY ALERT: $_fullName needs help. Location: $locationLabel',
-        triggeredBy: 'student_dashboard',
-        alertId: alertRef.id,
-      );
-      await alertRef.set({
-        'broadcastStatus': broadcast.status,
-        'notifiedGuardianCount': audience.phones.length,
-        'broadcastSentCount': broadcast.sent,
-        'broadcastFailedCount': broadcast.failed,
-        'broadcastAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
+      };
+      if (hasPoint) {
+        alertPayload['coordinates'] =
+            GeoPoint(mapPoint.latitude, mapPoint.longitude);
+        alertPayload['latitude'] = mapPoint.latitude;
+        alertPayload['longitude'] = mapPoint.longitude;
+      }
+
+      // Create the alert first so parents/admins see it immediately.
+      final alertRef =
+          await _firestore.collection('emergency_alerts').add(alertPayload);
+
       if (mounted) {
         setState(() {
           _selectedNavIndex = 0;
-          _nextMapFocusPoint = mapPoint;
-          _deviceCoordinates = mapPoint;
-          _deviceLocation = locationLabel;
+          if (hasPoint) {
+            _nextMapFocusPoint = mapPoint;
+            _deviceCoordinates = mapPoint;
+            _deviceLocation = locationLabel;
+          }
           _avatarMood = 'angry';
         });
       }
+
       final guardianLabel = audience.phones.isEmpty
           ? 'linked guardians'
           : '${audience.phones.length} guardian contact${audience.phones.length == 1 ? '' : 's'}';
       _showActionSnack(
-        livePoint != null
+        usedLivePhoneGps
             ? 'SOS sent to $guardianLabel with your live phone location.'
-            : 'SOS sent to $guardianLabel using your last linked location.',
+            : hasPoint
+            ? 'SOS sent to $guardianLabel. Refining GPS...'
+            : 'SOS sent to $guardianLabel. Acquiring GPS...',
       );
+
+      // SMS + location refine run after the alert is already live.
+      unawaited(() async {
+        try {
+          final broadcast = await _guardianService.notifyAudience(
+            audience: audience,
+            message:
+                'EMERGENCY ALERT: $_fullName needs help. Location: $locationLabel',
+            triggeredBy: 'student_dashboard',
+            alertId: alertRef.id,
+          );
+          await alertRef.set({
+            'broadcastStatus': broadcast.status,
+            'notifiedGuardianCount': audience.phones.length,
+            'broadcastSentCount': broadcast.sent,
+            'broadcastFailedCount': broadcast.failed,
+            'broadcastAt': FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true));
+        } catch (e) {
+          debugPrint('SOS broadcast failed: $e');
+        }
+      }());
+
+      if (hasPoint) {
+        unawaited(_syncLocationToFirestore(mapPoint, locationLabel));
+      }
+      // Always try to tighten GPS after the alert is already out.
+      if (!usedLivePhoneGps ||
+          sosLocation.accuracyMeters > 40 ||
+          !hasPoint) {
+        unawaited(_refineSosAlertLocation(alertRef.id));
+      } else {
+        // Still refresh once in the background for best accuracy.
+        unawaited(_refineSosAlertLocation(alertRef.id));
+      }
     } catch (e) {
       _showActionSnack('Failed to send SOS alert: $e', isError: true);
+    } finally {
+      if (mounted) setState(() => _isSendingSos = false);
     }
   }
 
@@ -3775,8 +4106,10 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
         // When emergency is active, focus on the SOS coordinates.
         // When not in emergency (e.g. false alarm or resolved), only show location if there is an active linked device.
         final mapPoint = isEmergency
-            ? (sosState.coordinate ?? _nextMapFocusPoint ?? _deviceCoordinates)
-            : (_deviceCoordinates ??
+            ? (sosState.coordinate ??
+                _nextMapFocusPoint ??
+                _bestDisplayCoordinates)
+            : (_bestDisplayCoordinates ??
                 (hasLinkedDevice && _deviceStatus != 'offline'
                     ? _deviceCoordinates
                     : null));
@@ -3847,8 +4180,10 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
                 if (!(sosState.isActive || sosState.isAcknowledged)) ...[
                   const SizedBox(height: 14),
                   _buildPanelAction(
-                    label: 'SEND SOS',
-                    onTap: _createSosAlert,
+                    label: _isSendingSos ? 'SENDING SOS...' : 'SEND SOS',
+                    onTap: _isSendingSos
+                        ? () async {}
+                        : _createSosAlert,
                   ),
                 ],
                 if (sosState.isActive || sosState.isAcknowledged) ...[

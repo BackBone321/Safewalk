@@ -293,9 +293,7 @@ async function sendGuardianSmsBatch(phones, message, alertId) {
     return {status: "not_configured", sent: 0, failed: phones.length};
   }
 
-  let sent = 0;
-  let failed = 0;
-  for (const phone of phones) {
+  const outcomes = await Promise.all(phones.map(async (phone) => {
     try {
       const response = await fetch(endpoint, {
         method: "POST",
@@ -313,16 +311,18 @@ async function sendGuardianSmsBatch(phones, message, alertId) {
         providerResponse: body,
         error: success ? "" : `SMS send failed (${response.status})`,
       });
-      if (success) sent += 1;
-      else failed += 1;
+      return success;
     } catch (error) {
-      failed += 1;
       await logGuardianSms(phone, message, "failed", {
         alertId,
         error: error.message || String(error),
       });
+      return false;
     }
-  }
+  }));
+
+  const sent = outcomes.filter(Boolean).length;
+  const failed = outcomes.length - sent;
   return {
     status: sent === 0 ? "failed" : failed === 0 ? "sent" : "partial",
     sent,
@@ -464,9 +464,59 @@ exports.onEmergencyAlertCreated = functions.firestore
         Math.abs(coordLat) <= 90 &&
         Math.abs(coordLng) <= 180;
 
+      const locationSource = String(data.locationSource || "").toLowerCase();
       const sentByDevice =
-        data.triggeredBy === "iot_device" || data.locationSource === "device_gps";
-      if (hasValidAlertCoords && sentByDevice) {
+        data.triggeredBy === "iot_device" ||
+        locationSource === "device_gps" ||
+        locationSource === "device_lbs" ||
+        locationSource === "last_known";
+      const approximateDeviceFix =
+        locationSource === "device_lbs" || locationSource === "last_known";
+
+      // For approximate LilyGo LBS pins, prefer the linked student's phone GPS.
+      const studentUid = String(data.studentUid || data.uid || "").trim();
+      if (
+        sentByDevice &&
+        approximateDeviceFix &&
+        studentUid &&
+        studentUid !== deviceId &&
+        studentUid !== "safewalk_device_001"
+      ) {
+        try {
+          const userSnap = await admin.firestore().collection("users").doc(studentUid).get();
+          const userData = userSnap.exists ? userSnap.data() : null;
+          const userCoords = userData && userData.coordinates;
+          const phoneLat = userCoords && typeof userCoords.latitude === "number"
+            ? userCoords.latitude
+            : (userData && typeof userData.latitude === "number" ? userData.latitude : 0);
+          const phoneLng = userCoords && typeof userCoords.longitude === "number"
+            ? userCoords.longitude
+            : (userData && typeof userData.longitude === "number" ? userData.longitude : 0);
+          const phoneValid =
+            (Math.abs(phoneLat) > 0.0001 || Math.abs(phoneLng) > 0.0001) &&
+            Math.abs(phoneLat) <= 90 &&
+            Math.abs(phoneLng) <= 180 &&
+            !(Math.abs(phoneLat - 14.5995) < 0.005 && Math.abs(phoneLng - 120.9842) < 0.005);
+          if (phoneValid) {
+            const phoneLabel = `${phoneLat.toFixed(6)}, ${phoneLng.toFixed(6)}`;
+            await snapshot.ref.set({
+              coordinates: new admin.firestore.GeoPoint(phoneLat, phoneLng),
+              location: phoneLabel,
+              latitude: phoneLat,
+              longitude: phoneLng,
+              locationSource: "phone_gps_enriched",
+              deviceLocationKept: hasValidAlertCoords
+                ? `${coordLat.toFixed(6)}, ${coordLng.toFixed(6)}`
+                : "",
+            }, {merge: true});
+            console.log(`Enriched alert ${alertId} with student phone GPS: ${phoneLabel}`);
+          }
+        } catch (enrichErr) {
+          console.error(`Failed to enrich alert ${alertId} with phone GPS:`, enrichErr);
+        }
+      }
+
+      if (hasValidAlertCoords && sentByDevice && locationSource === "device_gps") {
         if (data.location && !String(data.location).startsWith("0.0000")) {
           deviceUpdate.location = data.location;
         }
@@ -477,24 +527,52 @@ exports.onEmergencyAlertCreated = functions.firestore
         deviceUpdate.longitude = coordLng;
       } else if (!hasValidAlertCoords) {
         try {
-          const devSnap = await admin.firestore().collection("devices").doc(deviceId).get();
-          const devData = devSnap.exists ? devSnap.data() : null;
-          const devCoords = devData && devData.coordinates;
-          const devLat = devCoords && typeof devCoords.latitude === "number"
-            ? devCoords.latitude
-            : (devData && typeof devData.latitude === "number" ? devData.latitude : 0);
-          const devLng = devCoords && typeof devCoords.longitude === "number"
-            ? devCoords.longitude
-            : (devData && typeof devData.longitude === "number" ? devData.longitude : 0);
-          if (Math.abs(devLat) > 0.0001 || Math.abs(devLng) > 0.0001) {
-            const fallbackLabel = `${devLat.toFixed(6)}, ${devLng.toFixed(6)}`;
-            await snapshot.ref.set({
-              coordinates: new admin.firestore.GeoPoint(devLat, devLng),
-              location: fallbackLabel,
-              latitude: devLat,
-              longitude: devLng,
-            }, { merge: true });
-            console.log(`Backfilled alert ${alertId} with valid device coordinates: ${fallbackLabel}`);
+          // Prefer student phone coordinates before falling back to device doc.
+          let filled = false;
+          if (studentUid && studentUid !== deviceId && studentUid !== "safewalk_device_001") {
+            const userSnap = await admin.firestore().collection("users").doc(studentUid).get();
+            const userData = userSnap.exists ? userSnap.data() : null;
+            const userCoords = userData && userData.coordinates;
+            const phoneLat = userCoords && typeof userCoords.latitude === "number"
+              ? userCoords.latitude
+              : (userData && typeof userData.latitude === "number" ? userData.latitude : 0);
+            const phoneLng = userCoords && typeof userCoords.longitude === "number"
+              ? userCoords.longitude
+              : (userData && typeof userData.longitude === "number" ? userData.longitude : 0);
+            if ((Math.abs(phoneLat) > 0.0001 || Math.abs(phoneLng) > 0.0001) &&
+                Math.abs(phoneLat) <= 90 && Math.abs(phoneLng) <= 180) {
+              const phoneLabel = `${phoneLat.toFixed(6)}, ${phoneLng.toFixed(6)}`;
+              await snapshot.ref.set({
+                coordinates: new admin.firestore.GeoPoint(phoneLat, phoneLng),
+                location: phoneLabel,
+                latitude: phoneLat,
+                longitude: phoneLng,
+                locationSource: "phone_gps_enriched",
+              }, {merge: true});
+              filled = true;
+              console.log(`Backfilled alert ${alertId} with student phone GPS: ${phoneLabel}`);
+            }
+          }
+          if (!filled) {
+            const devSnap = await admin.firestore().collection("devices").doc(deviceId).get();
+            const devData = devSnap.exists ? devSnap.data() : null;
+            const devCoords = devData && devData.coordinates;
+            const devLat = devCoords && typeof devCoords.latitude === "number"
+              ? devCoords.latitude
+              : (devData && typeof devData.latitude === "number" ? devData.latitude : 0);
+            const devLng = devCoords && typeof devCoords.longitude === "number"
+              ? devCoords.longitude
+              : (devData && typeof devData.longitude === "number" ? devData.longitude : 0);
+            if (Math.abs(devLat) > 0.0001 || Math.abs(devLng) > 0.0001) {
+              const fallbackLabel = `${devLat.toFixed(6)}, ${devLng.toFixed(6)}`;
+              await snapshot.ref.set({
+                coordinates: new admin.firestore.GeoPoint(devLat, devLng),
+                location: fallbackLabel,
+                latitude: devLat,
+                longitude: devLng,
+              }, { merge: true });
+              console.log(`Backfilled alert ${alertId} with valid device coordinates: ${fallbackLabel}`);
+            }
           }
         } catch (backfillErr) {
           console.error(`Failed to backfill alert ${alertId} from device ${deviceId}:`, backfillErr);

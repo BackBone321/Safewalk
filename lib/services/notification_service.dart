@@ -162,37 +162,47 @@ class NotificationService {
       );
     }
 
-    var sent = 0;
-    var failed = 0;
-    for (final phone in targets) {
-      if (!isSmsConfigured) {
-        await _logSms(
-          phoneNumber: phone,
-          message: message,
-          status: 'not_configured',
-          error: 'SMS gateway configuration is missing.',
-          triggeredBy: triggeredBy,
-          alertId: alertId,
-        );
-        failed++;
-        continue;
-      }
-      try {
-        await sendSmsNotification(
-          phoneNumber: phone,
-          message: message,
-          triggeredBy: triggeredBy,
-          alertId: alertId,
-        );
-        sent++;
-      } catch (_) {
-        failed++;
-      }
+    if (!isSmsConfigured) {
+      await Future.wait(
+        targets.map(
+          (phone) => _logSms(
+            phoneNumber: phone,
+            message: message,
+            status: 'not_configured',
+            error: 'SMS gateway configuration is missing.',
+            triggeredBy: triggeredBy,
+            alertId: alertId,
+          ),
+        ),
+      );
+      return SmsBroadcastResult(
+        status: 'not_configured',
+        sent: 0,
+        failed: targets.length,
+      );
     }
 
-    final status = !isSmsConfigured
-        ? 'not_configured'
-        : sent == 0
+    // Send every guardian SMS in parallel so one slow number does not delay
+    // the rest of an emergency broadcast.
+    final outcomes = await Future.wait(
+      targets.map((phone) async {
+        try {
+          await sendSmsNotification(
+            phoneNumber: phone,
+            message: message,
+            triggeredBy: triggeredBy,
+            alertId: alertId,
+          );
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }),
+    );
+
+    final sent = outcomes.where((ok) => ok).length;
+    final failed = outcomes.length - sent;
+    final status = sent == 0
         ? 'failed'
         : failed == 0
         ? 'sent'
