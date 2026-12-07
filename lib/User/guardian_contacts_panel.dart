@@ -6,7 +6,7 @@ import '../services/guardian_service.dart';
 
 /// Add, edit, and delete the guardian contacts notified on an emergency alert.
 class GuardianContactsPanel extends StatefulWidget {
-  const GuardianContactsPanel({super.key, required this.studentUid});
+  GuardianContactsPanel({super.key, required this.studentUid});
 
   final String studentUid;
 
@@ -87,7 +87,7 @@ class _GuardianContactsPanelState extends State<GuardianContactsPanel> {
                               value: value,
                               child: Text(
                                 value,
-                                style: const TextStyle(fontFamily: _bf),
+                                style: TextStyle(fontFamily: _bf),
                               ),
                             ),
                           )
@@ -105,7 +105,7 @@ class _GuardianContactsPanelState extends State<GuardianContactsPanel> {
               actions: [
                 TextButton(
                   onPressed: saving ? null : () => Navigator.pop(dialogContext),
-                  child: const Text(
+                  child: Text(
                     'CANCEL',
                     style: TextStyle(
                       fontFamily: _bf,
@@ -155,7 +155,7 @@ class _GuardianContactsPanelState extends State<GuardianContactsPanel> {
                         },
                   child: Text(
                     saving ? 'SAVING...' : 'SAVE',
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontFamily: _bf,
                       letterSpacing: 1.2,
                     ),
@@ -179,18 +179,18 @@ class _GuardianContactsPanelState extends State<GuardianContactsPanel> {
       builder: (dialogContext) {
         return AlertDialog(
           backgroundColor: AppColors.offWhite,
-          title: const Text(
+          title: Text(
             'Remove guardian?',
             style: TextStyle(fontFamily: _hf, color: AppColors.green),
           ),
           content: Text(
             '${contact.name} (${contact.phoneNumber}) will no longer receive emergency alerts.',
-            style: const TextStyle(fontFamily: _bf, height: 1.4),
+            style: TextStyle(fontFamily: _bf, height: 1.4),
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text(
+              child: Text(
                 'KEEP',
                 style: TextStyle(fontFamily: _bf, color: AppColors.textSub),
               ),
@@ -279,7 +279,7 @@ class _GuardianContactsPanelState extends State<GuardianContactsPanel> {
             ),
           ),
           const SizedBox(height: 8),
-          const Text(
+          Text(
             'Add, edit, or remove people who should be contacted. A help or SOS alert is sent to every saved guardian.',
             style: TextStyle(
               fontFamily: _bf,
@@ -290,8 +290,8 @@ class _GuardianContactsPanelState extends State<GuardianContactsPanel> {
           ),
           const SizedBox(height: 14),
           if (studentUid.isEmpty)
-            const Text(
-              'Select a student before managing guardians.',
+            Text(
+              'Add a Safewalk device first, then manage guardians for that child.',
               style: TextStyle(fontFamily: _bf, color: AppColors.textSub),
             )
           else
@@ -301,11 +301,11 @@ class _GuardianContactsPanelState extends State<GuardianContactsPanel> {
                 if (snapshot.hasError) {
                   return Text(
                     'Could not load guardians: ${snapshot.error}',
-                    style: const TextStyle(fontFamily: _bf, fontSize: 12),
+                    style: TextStyle(fontFamily: _bf, fontSize: 12),
                   );
                 }
                 if (!snapshot.hasData) {
-                  return const Padding(
+                  return Padding(
                     padding: EdgeInsets.symmetric(vertical: 12),
                     child: Center(
                       child: CircularProgressIndicator(
@@ -328,7 +328,7 @@ class _GuardianContactsPanelState extends State<GuardianContactsPanel> {
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(color: AppColors.border),
                         ),
-                        child: const Text(
+                        child: Text(
                           'No guardians yet. Add a name and phone number so alerts have someone to reach.',
                           style: TextStyle(
                             fontFamily: _bf,
@@ -359,17 +359,17 @@ class _GuardianContactsPanelState extends State<GuardianContactsPanel> {
                                     children: [
                                       Text(
                                         contact.name,
-                                        style: const TextStyle(
+                                        style: TextStyle(
                                           fontFamily: _bf,
                                           color: AppColors.green,
                                           fontSize: 14,
                                           fontWeight: FontWeight.w600,
                                         ),
                                       ),
-                                      const SizedBox(height: 2),
+                                      SizedBox(height: 2),
                                       Text(
                                         contact.phoneNumber,
-                                        style: const TextStyle(
+                                        style: TextStyle(
                                           fontFamily: _bf,
                                           color: AppColors.textMain,
                                           fontSize: 12,
@@ -377,7 +377,7 @@ class _GuardianContactsPanelState extends State<GuardianContactsPanel> {
                                       ),
                                       Text(
                                         contact.relationship,
-                                        style: const TextStyle(
+                                        style: TextStyle(
                                           fontFamily: _bf,
                                           color: AppColors.textSub,
                                           fontSize: 11,
@@ -418,7 +418,7 @@ class _GuardianContactsPanelState extends State<GuardianContactsPanel> {
                           ),
                         );
                       }),
-                    const SizedBox(height: 4),
+                    SizedBox(height: 4),
                     SizedBox(
                       width: double.infinity,
                       child: ElevatedButton.icon(

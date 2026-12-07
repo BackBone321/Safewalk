@@ -4,32 +4,12 @@ import '../auth/auth_service.dart';
 import 'register.dart';
 import 'forgot_password.dart';
 import '../admin/admin_dashboard.dart';
-import '../User/user_dashboard.dart';
 import '../User/parent_dashboard.dart';
+import '../theme/app_colors_bridge.dart';
+import '../theme/app_theme.dart';
+import '../main.dart' show themeController;
 
-// ─────────────────────────────────────────────
-//  Colour Palette — white / light luxury theme
-// ─────────────────────────────────────────────
-class AppColors {
-  static const white = Color(0xFFFFFFFF);
-  static const offWhite = Color(0xFFF7F5F0);
-  static const cream = Color(0xFFF0EBE0);
-  static const gold = Color(0xFFC9A551);
-  static const goldDark = Color(0xFFA8843A);
-  static const goldLt = Color(0xFFE8D08A);
-  static const green = Color(0xFF0B2C1E);
-  static const greenMid = Color(0xFF134D33);
-  static const bright = Color(0xFF2CA86E);
-  static const border = Color(0x55C9A551);
-  static const glass = Color(0xFFFFFFFF);
-  static const shadow = Color(0x14000000);
-  static const textMain = Color(0xFF1A1A1A);
-  static const textSub = Color(0xFF888880);
-
-  static const deep = Color(0xFFF7F5F0);
-  static const forest = Color(0xFFEDF7F1);
-  static const emerald = Color(0xFF134D33);
-}
+export '../theme/app_colors_bridge.dart' show AppColors;
 
 // ─────────────────────────────────────────────
 //  Particle model
@@ -115,17 +95,17 @@ class _LoginPageState extends State<LoginPage> with TickerProviderStateMixin {
           context,
           MaterialPageRoute(builder: (_) => const AdminDashboardPage()),
         );
-      } else if (role == 'student' || role == 'user') {
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(builder: (_) => const UserDashboardPage()),
-        );
       } else if (role == 'parent') {
         Navigator.pushReplacement(
           context,
           MaterialPageRoute(builder: (_) => const ParentDashboardPage()),
         );
+      } else if (role == 'student' || role == 'user') {
+        // Parent-only system — unsupported roles stay on login.
+        await _authService.signOut();
       } else {
+        await _authService.signOut();
+        if (!mounted) return;
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('Unknown role: $role')));
@@ -219,12 +199,16 @@ class _LoginPageState extends State<LoginPage> with TickerProviderStateMixin {
     final size = MediaQuery.of(context).size;
     final isCompactLayout = size.width < 980;
 
-    return Scaffold(
+    return AnimatedBuilder(
+      animation: themeController,
+      builder: (context, _) {
+        AppColors.syncFromController(themeController);
+        return Scaffold(
       backgroundColor: AppColors.offWhite,
       body: Stack(
         children: [
           Container(
-            decoration: const BoxDecoration(
+            decoration: BoxDecoration(
               gradient: RadialGradient(
                 center: Alignment(-0.45, -0.75),
                 radius: 1.7,
@@ -244,6 +228,13 @@ class _LoginPageState extends State<LoginPage> with TickerProviderStateMixin {
                   colors: [AppColors.green, AppColors.bright, AppColors.gold],
                 ),
               ),
+            ),
+          ),
+          Positioned(
+            top: 8,
+            right: 8,
+            child: SafeArea(
+              child: ThemeToggleButton(controller: themeController),
             ),
           ),
 
@@ -280,7 +271,7 @@ class _LoginPageState extends State<LoginPage> with TickerProviderStateMixin {
                               opacity: _brandFade,
                               child: SlideTransition(
                                 position: _brandSlide,
-                                child: const _BrandPanel(isCompact: true),
+                                child: _BrandPanel(isCompact: true),
                               ),
                             ),
                             const SizedBox(height: 18),
@@ -327,7 +318,7 @@ class _LoginPageState extends State<LoginPage> with TickerProviderStateMixin {
                                 opacity: _brandFade,
                                 child: SlideTransition(
                                   position: _brandSlide,
-                                  child: const _BrandPanel(),
+                                  child: _BrandPanel(),
                                 ),
                               ),
                             ),
@@ -376,6 +367,8 @@ class _LoginPageState extends State<LoginPage> with TickerProviderStateMixin {
         ],
       ),
     );
+      },
+    );
   }
 }
 
@@ -385,7 +378,7 @@ class _LoginPageState extends State<LoginPage> with TickerProviderStateMixin {
 class _BrandPanel extends StatelessWidget {
   final bool isCompact;
 
-  const _BrandPanel({this.isCompact = false});
+  _BrandPanel({this.isCompact = false});
 
   @override
   Widget build(BuildContext context) {
@@ -395,7 +388,7 @@ class _BrandPanel extends StatelessWidget {
       decoration: BoxDecoration(
         color: AppColors.white.withOpacity(0.88),
         border: Border.all(color: AppColors.border),
-        boxShadow: const [
+        boxShadow: [
           BoxShadow(
             color: AppColors.shadow,
             blurRadius: 30,
@@ -469,7 +462,7 @@ class _BrandPanel extends StatelessWidget {
           Container(
             width: 56,
             height: 1,
-            decoration: const BoxDecoration(
+            decoration: BoxDecoration(
               gradient: LinearGradient(
                 colors: [AppColors.gold, Colors.transparent],
               ),
@@ -501,7 +494,7 @@ class _VerticalSeparator extends StatelessWidget {
     return Container(
       width: 1,
       height: 320,
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
@@ -530,7 +523,7 @@ class _LoginCard extends StatelessWidget {
   final VoidCallback onRegister;
   final VoidCallback onForgotPassword;
 
-  const _LoginCard({
+  _LoginCard({
     required this.slideAnim,
     required this.fadeAnim,
     required this.emailCtrl,
@@ -558,7 +551,7 @@ class _LoginCard extends StatelessWidget {
             color: AppColors.white,
             border: Border.all(color: AppColors.border, width: 1),
             borderRadius: BorderRadius.circular(2),
-            boxShadow: const [
+            boxShadow: [
               BoxShadow(
                 color: AppColors.shadow,
                 blurRadius: 40,
@@ -575,7 +568,7 @@ class _LoginCard extends StatelessWidget {
                 right: 0,
                 child: Container(
                   height: 1,
-                  decoration: const BoxDecoration(
+                  decoration: BoxDecoration(
                     gradient: LinearGradient(
                       colors: [
                         Colors.transparent,
@@ -658,13 +651,13 @@ class _LoginCard extends StatelessWidget {
                               onChanged: onRemember,
                               activeColor: AppColors.green,
                               checkColor: AppColors.gold,
-                              side: const BorderSide(
+                              side: BorderSide(
                                 color: AppColors.border,
                                 width: 1,
                               ),
                             ),
                           ),
-                          const SizedBox(width: 10),
+                          SizedBox(width: 10),
                           Text(
                             'REMEMBER ME',
                             style: TextStyle(
@@ -676,7 +669,7 @@ class _LoginCard extends StatelessWidget {
                           ),
                         ],
                       ),
-                      const SizedBox(height: 12),
+                      SizedBox(height: 12),
                       GestureDetector(
                         onTap: onForgotPassword,
                         child: Text(
@@ -703,13 +696,13 @@ class _LoginCard extends StatelessWidget {
                                   onChanged: onRemember,
                                   activeColor: AppColors.green,
                                   checkColor: AppColors.gold,
-                                  side: const BorderSide(
+                                  side: BorderSide(
                                     color: AppColors.border,
                                     width: 1,
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 10),
+                              SizedBox(width: 10),
                               Text(
                                 'REMEMBER ME',
                                 style: TextStyle(
@@ -849,7 +842,7 @@ class _LuxuryFieldState extends State<_LuxuryField>
               fontWeight: FontWeight.w300,
             ),
           ),
-          const SizedBox(height: 10),
+          SizedBox(height: 10),
           Stack(
             children: [
               Container(
@@ -865,7 +858,7 @@ class _LuxuryFieldState extends State<_LuxuryField>
                   controller: widget.controller,
                   keyboardType: widget.keyboardType,
                   obscureText: widget.obscure,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 14,
                     letterSpacing: 2,
                     color: AppColors.textMain,
@@ -944,7 +937,7 @@ class _SignInButton extends StatelessWidget {
                       color: AppColors.gold,
                     ),
                   )
-                : const Text(
+                : Text(
                     'LOGIN',
                     style: TextStyle(
                       color: AppColors.white,

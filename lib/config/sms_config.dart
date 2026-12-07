@@ -1,12 +1,12 @@
+import 'app_config.dart';
+
 class SmsGatewayConfig {
-  // Configure these values based on your SMS provider (Twilio, Semaphore, etc.).
-  // Example endpoint: https://api.semaphore.co/api/v4/messages
-  static const String endpoint = '';
-  static const String apiKey = '';
-  static const String senderId = 'SAFEWALK';
+  // Prefer `--dart-define=SMS_ENDPOINT=...` and `SMS_API_KEY=...` at build time.
+  static String get endpoint => AppConfig.smsEndpoint;
+  static String get apiKey => AppConfig.smsApiKey;
+  static String get senderId => AppConfig.smsSenderId;
 
   // Most providers use Authorization: Bearer <token>.
-  // Change this if your provider expects a different header.
   static const String authHeaderName = 'Authorization';
   static const String authHeaderValuePrefix = 'Bearer ';
 

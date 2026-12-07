@@ -45,9 +45,11 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>SafeWalk uses the camera to scan Safewalk device QR codes for pairing.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>SafeWalk uses your location to send accurate SOS alerts to guardians.</string>
+	<string>SafeWalk uses your phone GPS so parents can see their own position on the live map and measure distance to their child, and so students can share accurate SOS locations with guardians.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>SafeWalk uses your location to send accurate SOS alerts to guardians.</string>
+	<string>SafeWalk uses your phone GPS for live parent–child tracking while the app is in use, and for accurate student SOS alerts.</string>
 </dict>
 </plist>

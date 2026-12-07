@@ -16,7 +16,6 @@ import '../models/guardian_contact.dart';
 import '../services/guardian_service.dart';
 import '../utils/google_maps_web_guard.dart';
 import 'guardian_contacts_panel.dart';
-
 class UserDashboardPage extends StatefulWidget {
   const UserDashboardPage({super.key});
 
@@ -310,10 +309,12 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
     if (myPhone.isNotEmpty && docPhone.isNotEmpty && docPhone == myPhone) {
       return true;
     }
-    if (docDeviceId == 'safewalk_device_001' ||
-        docUid == 'safewalk_device_001' ||
-        docStudentUid == 'safewalk_device_001' ||
-        docTriggeredBy == 'iot_device') {
+    // IoT alerts match only when this student owns that deviceId.
+    if (docTriggeredBy == 'iot_device' &&
+        docDeviceId.isNotEmpty &&
+        currentDev.isNotEmpty &&
+        !currentDev.startsWith('Device GPS') &&
+        docDeviceId == currentDev) {
       return true;
     }
     return false;
@@ -449,12 +450,13 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
 
   LatLng get _mapCenter => _bestDisplayCoordinates ?? _defaultMapCenter;
 
-  /// Demo/default tracker IDs must never override the student's phone GPS.
+  /// Empty / UI placeholder labels only — real registry IDs (incl. legacy
+  /// `safewalk_device_001`) are treated as normal hardware.
   bool _isDemoOrPlaceholderDevice(String id) {
     final cleaned = id.trim().toLowerCase();
     return cleaned.isEmpty ||
         cleaned == 'not linked' ||
-        cleaned == 'safewalk_device_001' ||
+        cleaned == 'unpaired' ||
         cleaned.startsWith('device gps');
   }
 
@@ -1012,7 +1014,6 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
 
   void _applyDeviceDocData(String fallbackId, Map<String, dynamic> data) {
     final deviceId = (data['deviceId'] ?? fallbackId).toString();
-    // Never let the shared demo tracker move this student's pin.
     if (_isDemoOrPlaceholderDevice(deviceId) ||
         _isDemoOrPlaceholderDevice(fallbackId)) {
       if (!mounted) return;
@@ -1020,11 +1021,20 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
         _deviceId = 'Not linked';
         _deviceName = 'No linked device';
         _deviceStatus = 'offline';
-        if (_linkedDeviceId == deviceId ||
-            _linkedDeviceId == fallbackId ||
-            _linkedDeviceId == 'safewalk_device_001') {
+        if (_linkedDeviceId == deviceId || _linkedDeviceId == fallbackId) {
           _linkedDeviceId = '';
         }
+      });
+      return;
+    }
+    // Soft-deactivated registry entries must not drive the student pin.
+    final status = (data['status'] ?? 'active').toString().toLowerCase();
+    if (status == 'inactive' ||
+        status == 'deleted' ||
+        data['isActive'] == false) {
+      if (!mounted) return;
+      setState(() {
+        _deviceStatus = 'offline';
       });
       return;
     }
@@ -1167,8 +1177,7 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
         }
       }
 
-      // Do NOT auto-link every student to safewalk_device_001 — that demo
-      // tracker has its own coordinates and was causing wrong map pins.
+      // Only auto-link devices explicitly owned by this student / phone.
 
       if (resolvedDeviceId.isNotEmpty &&
           resolvedData != null &&

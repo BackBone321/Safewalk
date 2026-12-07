@@ -20,7 +20,8 @@ class _AddDevicePageState extends State<AddDevicePage> {
   bool _isDetectingLocation = false;
 
   bool _isValidPhilippineMobile(String value) {
-    final regex = RegExp(r'^(09\d{9}|\+639\d{9})$');
+    // Philippine mobile only (normalized later to +639…).
+    final regex = RegExp(r'^(09\d{9}|\+639\d{9}|639\d{9}|9\d{9})$');
     return regex.hasMatch(value);
   }
 
@@ -100,9 +101,50 @@ class _AddDevicePageState extends State<AddDevicePage> {
       return;
     }
 
+    if (!RegExp(r'^[A-Za-z0-9_\-]{4,64}$').hasMatch(deviceId)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Device ID must be 4–64 characters (letters, numbers, _ or -).',
+          ),
+        ),
+      );
+      return;
+    }
+
     setState(() => _isSaving = true);
 
     try {
+      final devices = FirebaseFirestore.instance.collection('devices');
+      final existing = await devices.doc(deviceId).get();
+      if (existing.exists) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Device ID "$deviceId" is already registered. Choose a unique ID.',
+            ),
+          ),
+        );
+        return;
+      }
+      // Also reject if another doc already uses this deviceId field.
+      final byField = await devices
+          .where('deviceId', isEqualTo: deviceId)
+          .limit(1)
+          .get();
+      if (byField.docs.isNotEmpty) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Device ID "$deviceId" already exists on another registry entry.',
+            ),
+          ),
+        );
+        return;
+      }
+
       final parts = location.split(',');
       double? lat;
       double? lng;
@@ -114,22 +156,29 @@ class _AddDevicePageState extends State<AddDevicePage> {
       final deviceData = <String, dynamic>{
         'deviceId': deviceId,
         'deviceName': deviceName,
+        'deviceType': 'esp32_safewalk',
         'phoneNumber': phone,
         'location': location,
         'status': 'active',
+        'isActive': true,
+        'pairingQrPayload': 'SAFEWALK:DEVICE:$deviceId',
         'createdAt': FieldValue.serverTimestamp(),
+        'updatedAt': FieldValue.serverTimestamp(),
       };
       if (lat != null && lng != null) {
-        deviceData['latitude'] = lat;
-        deviceData['longitude'] = lng;
-        deviceData['coordinates'] = GeoPoint(lat, lng);
+        // Never treat 0,0 as a valid seed location.
+        if (!(lat.abs() < 0.0001 && lng.abs() < 0.0001)) {
+          deviceData['latitude'] = lat;
+          deviceData['longitude'] = lng;
+          deviceData['coordinates'] = GeoPoint(lat, lng);
+        }
       }
 
-      await FirebaseFirestore.instance.collection('devices').doc(deviceId).set(deviceData);
+      await devices.doc(deviceId).set(deviceData);
 
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Device added successfully.')),
+        SnackBar(content: Text('Device "$deviceId" registered successfully.')),
       );
       Navigator.pop(context);
     } catch (e) {
@@ -159,8 +208,8 @@ class _AddDevicePageState extends State<AddDevicePage> {
         backgroundColor: AppColors.offWhite,
         elevation: 0,
         iconTheme: const IconThemeData(color: AppColors.green),
-        title: const Text(
-          'Add IoT Device',
+        title: Text(
+          'Provision Device ID',
           style: TextStyle(color: AppColors.green),
         ),
       ),
@@ -173,7 +222,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
             decoration: BoxDecoration(
               color: AppColors.white,
               border: Border.all(color: AppColors.border),
-              boxShadow: const [
+              boxShadow: [
                 BoxShadow(
                   color: AppColors.shadow,
                   blurRadius: 30,
@@ -185,7 +234,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'DEVICE REGISTRATION',
+                  'OPTIONAL PROVISIONING',
                   style: TextStyle(
                     fontSize: 9,
                     letterSpacing: 5,
@@ -195,13 +244,24 @@ class _AddDevicePageState extends State<AddDevicePage> {
                 ),
                 const SizedBox(height: 10),
                 const Text(
-                  'Add\nDevice',
+                  'Pre-create\nDevice ID',
                   style: TextStyle(
                     fontFamily: 'CormorantGaramond',
                     fontSize: 34,
                     fontWeight: FontWeight.w300,
                     height: 1.1,
                     color: AppColors.green,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  'Parents register devices in the Parent App. Use this only to '
+                  'pre-create an unused Device ID shell if needed.',
+                  style: TextStyle(
+                    fontFamily: 'JosefinSans',
+                    fontSize: 12,
+                    color: AppColors.textSub,
+                    height: 1.35,
                   ),
                 ),
                 const SizedBox(height: 24),
@@ -305,7 +365,7 @@ class _AdminTextField extends StatelessWidget {
   final TextInputType keyboardType;
   final Widget? suffix;
 
-  const _AdminTextField({
+  _AdminTextField({
     required this.label,
     required this.hint,
     required this.controller,
@@ -327,7 +387,7 @@ class _AdminTextField extends StatelessWidget {
             fontWeight: FontWeight.w300,
           ),
         ),
-        const SizedBox(height: 8),
+        SizedBox(height: 8),
         TextField(
           controller: controller,
           keyboardType: keyboardType,

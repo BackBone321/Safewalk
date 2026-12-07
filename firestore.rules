@@ -1,0 +1,214 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function uid() {
+      return request.auth.uid;
+    }
+    function userDocPath() {
+      return /databases/$(database)/documents/users/$(uid());
+    }
+    function userDoc() {
+      return get(userDocPath()).data;
+    }
+    function isAdmin() {
+      return signedIn()
+        && exists(userDocPath())
+        && userDoc().role == 'admin';
+    }
+    function isParent() {
+      return signedIn()
+        && exists(userDocPath())
+        && userDoc().role == 'parent';
+    }
+    // Parent App registration: signed-in user claiming ownership of the doc.
+    function ownsParentUid() {
+      return signedIn()
+        && request.resource.data.parentUid == uid();
+    }
+    function parentLinkedToStudent(studentUid) {
+      return exists(/databases/$(database)/documents/parent_student_links/$(uid() + '_' + studentUid))
+        && get(/databases/$(database)/documents/parent_student_links/$(uid() + '_' + studentUid)).data.status == 'accepted';
+    }
+
+    match /users/{userId} {
+      allow read: if signedIn() && (uid() == userId || isAdmin()
+        || (resource.data.role == 'student' && parentLinkedToStudent(userId)));
+      allow write: if signedIn() && (uid() == userId || isAdmin());
+    }
+
+    function ownsDeviceDoc(deviceId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/devices/$(deviceId))
+        && get(/databases/$(database)/documents/devices/$(deviceId)).data.parentUid == uid();
+    }
+
+    // ESP32 A7670 uses Firestore REST with API key only (request.auth == null).
+    // Without these exceptions, config GET / telemetry PATCH / alert POST return HTTP 403
+    // and SOS SMS has no cached guardian numbers.
+    function isUnauthDeviceFirmware() {
+      return request.auth == null;
+    }
+    function deviceTelemetryKeysOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly([
+          'status',
+          'lastSeen',
+          'updatedAt',
+          'location',
+          'coordinates',
+          'latitude',
+          'longitude',
+          'locationSource',
+          'gpsSource',
+          'accuracy',
+          'hdop',
+          'speed',
+          'batteryPercent',
+          'deviceStatus',
+          'hasGpsFix',
+          'lastGpsUpdate',
+          'sosActive',
+          'lastSosAt',
+          'lastVoiceAlertAt',
+          'lastLocationHistoryAt',
+          'lastLocationHistoryLat',
+          'lastLocationHistoryLng'
+        ]);
+    }
+
+    match /devices/{deviceId} {
+      // Parents need list/get while signed in. Firmware needs get by exact doc id
+      // to pull SOS SMS recipients (parentPhoneNumber / guardianPhonesCsv).
+      allow get: if signedIn()
+        || (isUnauthDeviceFirmware()
+            && resource.data.keys().hasAny(['deviceId', 'isActive']));
+      allow list: if signedIn();
+
+      // Parents register devices themselves (primary path).
+      allow create: if isAdmin()
+        || (ownsParentUid()
+            && request.resource.data.deviceId == deviceId
+            && request.resource.data.deviceName is string
+            && request.resource.data.isActive == true);
+
+      allow update: if isAdmin()
+        || (ownsParentUid()
+            && request.resource.data.deviceId == deviceId)
+        || (signedIn()
+            && resource.data.parentUid == uid()
+            && request.resource.data.deviceId == resource.data.deviceId)
+        // Soft-unpair: clear parentUid while preserving history.
+        || (signedIn()
+            && resource.data.parentUid == uid()
+            && request.resource.data.deviceId == resource.data.deviceId)
+        // Firmware telemetry / live GPS only — cannot change ownership or SOS contacts.
+        || (isUnauthDeviceFirmware()
+            && resource.data.deviceId == deviceId
+            && request.resource.data.deviceId == deviceId
+            && deviceTelemetryKeysOnly());
+
+      allow delete: if false;
+
+      // Append-only historical GPS samples (written by Cloud Functions / Admin SDK).
+      match /location_history/{histId} {
+        allow read: if isAdmin()
+          || ownsDeviceDoc(deviceId)
+          || (signedIn() && resource.data.parentUid == uid());
+        allow create: if isAdmin();
+        allow update, delete: if false;
+      }
+
+      // Derived STAY / MOVEMENT events (Cloud Functions). Raw GPS points stay intact.
+      match /location_events/{eventId} {
+        allow read: if isAdmin()
+          || ownsDeviceDoc(deviceId)
+          || (signedIn() && resource.data.parentId == uid())
+          || (signedIn() && resource.data.parentUid == uid());
+        allow create, update: if isAdmin();
+        allow delete: if false;
+      }
+    }
+
+    // Student-scoped history (admin reports + linked parents).
+    match /users/{userId}/location_history/{histId} {
+      allow read: if isAdmin()
+        || (signedIn() && uid() == userId)
+        || parentLinkedToStudent(userId);
+      allow create: if isAdmin()
+        || (signedIn() && uid() == userId);
+      allow update, delete: if false;
+    }
+
+    match /parent_device_assignments/{assignmentId} {
+      // Reads must work for conflict checks + own device list + admin monitor.
+      allow read: if signedIn();
+      allow create, update: if isAdmin() || ownsParentUid();
+      allow delete: if false;
+    }
+
+    match /device_registration_requests/{id} {
+      allow read: if signedIn() && (isAdmin() || resource.data.parentUid == uid());
+      allow create: if ownsParentUid();
+      allow update: if isAdmin()
+        || (signedIn() && resource.data.parentUid == uid());
+      allow delete: if false;
+    }
+
+    match /device_assignment_audit/{id} {
+      allow read: if isAdmin();
+      allow create: if signedIn();
+      allow update, delete: if false;
+    }
+
+    match /parent_student_links/{id} {
+      allow read: if signedIn() && (
+        isAdmin()
+        || resource.data.parentUid == uid()
+        || resource.data.studentUid == uid()
+      );
+      allow write: if signedIn();
+    }
+
+    match /emergency_alerts/{id} {
+      allow read: if signedIn();
+      // Firmware posts SOS/HELP alerts without Firebase Auth.
+      allow create: if signedIn()
+        || (isUnauthDeviceFirmware()
+            && request.resource.data.deviceId is string
+            && request.resource.data.deviceId.size() > 3
+            && request.resource.data.type is string);
+      allow update: if signedIn();
+      allow delete: if false;
+    }
+
+    match /login_logs/{id} {
+      allow create: if true;
+      allow read: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /system_settings/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /user_settings/{userId} {
+      allow read, write: if signedIn() && (uid() == userId || isAdmin());
+    }
+
+    match /walk_sessions/{id} {
+      allow read, write: if signedIn();
+    }
+
+    match /parent_student_invitations/{id} {
+      allow read, write: if signedIn();
+    }
+
+    match /{document=**} {
+      allow read, write: if isAdmin();
+    }
+  }
+}

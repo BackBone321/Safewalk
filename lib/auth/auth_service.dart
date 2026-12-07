@@ -250,14 +250,29 @@ class AuthService {
       password: password.trim(),
     );
 
+    final normalizedPhone = _normalizePhoneForLookup(phoneNumber);
     await _firestore.collection('users').doc(credential.user!.uid).set({
       'uid': credential.user!.uid,
       'fullName': fullName.trim(),
-      'email': email.trim(),
-      'phoneNumber': phoneNumber.trim(),
+      'email': email.trim().toLowerCase(),
+      'phoneNumber': normalizedPhone.isNotEmpty ? normalizedPhone : phoneNumber.trim(),
       'role': role.trim().toLowerCase(),
+      'accountStatus': 'active',
       'createdAt': FieldValue.serverTimestamp(),
     });
+  }
+
+  /// Never let audit logging break sign-in (rules / offline / etc.).
+  Future<void> _writeLoginLog(Map<String, dynamic> data) async {
+    try {
+      await _firestore.collection('login_logs').add({
+        ...data,
+        'timestamp': FieldValue.serverTimestamp(),
+      });
+    } catch (e) {
+      // ignore: avoid_print
+      print('login_logs write skipped: $e');
+    }
   }
 
   Future<LoginResult> signIn({
@@ -288,7 +303,7 @@ class AuthService {
 
         await _upsertAdminUserProfile(user);
 
-        await _firestore.collection('login_logs').add({
+        await _writeLoginLog({
           'uid': user.uid,
           'loginInput': normalizedInput,
           'email': _defaultAdminEmail,
@@ -296,7 +311,6 @@ class AuthService {
           'role': 'admin',
           'location': location,
           'deviceId': deviceId,
-          'timestamp': FieldValue.serverTimestamp(),
         });
 
         return LoginResult(
@@ -314,13 +328,12 @@ class AuthService {
             .get();
 
         if (query.docs.isEmpty) {
-          await _firestore.collection('login_logs').add({
+          await _writeLoginLog({
             'loginInput': input,
             'status': 'failed',
             'reason': 'Phone number not found',
             'location': location,
             'deviceId': deviceId,
-            'timestamp': FieldValue.serverTimestamp(),
           });
 
           return LoginResult(
@@ -333,13 +346,12 @@ class AuthService {
         emailToUse = (query.docs.first.data()['email'] ?? '').toString();
 
         if (emailToUse.isEmpty) {
-          await _firestore.collection('login_logs').add({
+          await _writeLoginLog({
             'loginInput': input,
             'status': 'failed',
             'reason': 'No email linked to this phone number',
             'location': location,
             'deviceId': deviceId,
-            'timestamp': FieldValue.serverTimestamp(),
           });
 
           return LoginResult(
@@ -359,11 +371,33 @@ class AuthService {
       final userDoc = await _firestore.collection('users').doc(uid).get();
 
       String role = 'user';
+      String accountStatus = 'active';
       if (userDoc.exists) {
         role = (userDoc.data()?['role'] ?? 'user').toString().toLowerCase();
+        accountStatus =
+            (userDoc.data()?['accountStatus'] ?? 'active').toString().toLowerCase();
       }
 
-      await _firestore.collection('login_logs').add({
+      if (accountStatus == 'inactive' || accountStatus == 'disabled') {
+        await _auth.signOut();
+        await _writeLoginLog({
+          'uid': uid,
+          'loginInput': normalizedInput,
+          'email': emailToUse,
+          'status': 'failed',
+          'reason': 'Account deactivated',
+          'role': role,
+          'location': location,
+          'deviceId': deviceId,
+        });
+        return LoginResult(
+          success: false,
+          role: role,
+          message: 'This account has been deactivated. Contact an administrator.',
+        );
+      }
+
+      await _writeLoginLog({
         'uid': uid,
         'loginInput': normalizedInput,
         'email': emailToUse,
@@ -371,7 +405,6 @@ class AuthService {
         'role': role,
         'location': location,
         'deviceId': deviceId,
-        'timestamp': FieldValue.serverTimestamp(),
       });
 
       return LoginResult(
@@ -380,13 +413,12 @@ class AuthService {
         message: 'Login successful.',
       );
     } catch (e) {
-      await _firestore.collection('login_logs').add({
+      await _writeLoginLog({
         'loginInput': loginInput.trim(),
         'status': 'failed',
         'reason': getMessageFromError(e),
         'location': location,
         'deviceId': deviceId,
-        'timestamp': FieldValue.serverTimestamp(),
       });
 
       return LoginResult(

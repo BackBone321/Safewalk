@@ -55,17 +55,18 @@ const char FIREBASE_API_KEY[] = "AIzaSyDaNNEfa8wqUZbfcsvhThuFo6MDDyTql5k"; // An
 const char DEVICE_ID[] = "safewalk_device_001";
 const char DEVICE_NAME[] = "LilyGo Tracker 001";
 
-// Hard fallbacks if Firestore is offline during SOS (PH mobiles).
-// Prefers live Firestore values when available.
-const char FALLBACK_PARENT_PHONE[] = "09568165326";
-const char FALLBACK_GUARDIAN_PHONES_CSV[] =
-    "09568165326,+639463872456,+639647422605";
+// Emergency SMS recipients come ONLY from this device's Firestore config
+// (parentPhoneNumber / guardianPhonesCsv / primaryEmergencyMobile /
+// secondaryEmergencyMobile), cached in RAM after fetchDeviceConfig().
+// Do NOT hardcode guardian numbers — offline SOS uses the last cached values.
+// These numbers receive HELP/SOS SMS only — never routine GPS updates.
 
 // Dynamic variables populated at runtime from SIM (AT+CNUM) and Firestore
 String devicePhoneNumber = "";
 String dynamicParentPhone = "";
 String dynamicGuardianPhonesCsv = "";
 String dynamicStudentName = "";
+String dynamicDeviceNickname = "";
 String dynamicParentUid = "";
 String dynamicStudentUid = "";
 bool pendingEmergencySMSCoordinateUpdate = false;
@@ -96,7 +97,7 @@ String gpsNmeaLineBuffer = "";
 // Emergency location freshness (do not silently treat stale cache as live GPS).
 const unsigned long GPS_FRESH_MAX_MS = 30000UL;       // <=30s = fresh GPS
 const unsigned long GPS_RECENT_CACHE_MS = 180000UL;   // <=3min acceptable as last_known
-const unsigned long GPS_SOS_FIX_WAIT_MS = 8000UL;     // bounded wait for fresh fix during SOS
+const unsigned long GPS_SOS_FIX_WAIT_MS = 3000UL;     // was 8000 — don't delay SMS for long GNSS waits
 const unsigned long GNSS_READY_WAIT_MS = 12000UL;     // wait for +CGNSSPWR: READY!
 
 // Probe results: avoid hammering unsupported AT commands every SOS.
@@ -116,9 +117,9 @@ unsigned long voiceRearmGraceUntilMs = 0;
 uint16_t voiceQuietStreak = 0;
 uint16_t voiceFreshQuietStreak = 0;           // quiet slices needed before fresh HELP counts
 const unsigned long VOICE_COOLDOWN_MS = 20000;        // 20 s after SOS finishes
-const uint16_t VOICE_REARM_QUIET_SLICES = 10;         // ~5 s truly quiet @ 0.5 s/slice
-const uint16_t VOICE_FRESH_QUIET_SLICES = 4;          // ~2 s quiet before fresh HELP accepted
-const unsigned long VOICE_POST_REARM_GRACE_MS = 5000; // ignore leftover locks after re-arm
+const uint16_t VOICE_REARM_QUIET_SLICES = 6;          // ~3 s quiet @ 0.5 s/slice (was 8)
+const uint16_t VOICE_FRESH_QUIET_SLICES = 2;          // ~1 s quiet before fresh HELP
+const unsigned long VOICE_POST_REARM_GRACE_MS = 1500; // was 3000 — shorter leftover ignore
 const unsigned long VOICE_REARM_FORCE_MS = 90000;     // force-rearm only after long wait + min quiet
 bool voiceDetectorArmed = true;               // voice SOS armed (one-shot latch)
 bool emergencyAlertBusy = false;              // blocks concurrent alert/SMS process
@@ -139,23 +140,23 @@ static SmsOutcome lastSmsOutcome = SMS_OUTCOME_FAIL;
 const unsigned long SMS_DELIVERY_REPORT_WAIT_MS = 2500;
 
 // Edge Impulse continuous keyword spotting (slice API).
-// HELP-ONLY SOS. Short "HELP" often scores 0.80–0.92 on ONE slice then dips —
-// a shifting 3-bit window stayed stuck at 1/2. Sticky 2-hit window fixes that
-// without lowering HELP_SCORE_MIN.
-const float HELP_SCORE_MIN = 0.72f;       // reject weak / partial matches
-const float HELP_SCORE_NEAR_STRONG = 0.80f; // clear HELP: ignore absolute Noise cap
-const float HELP_SCORE_INSTANT = 0.85f;   // single-slice lock for very clear HELP
-const float VOICE_KEYWORD_MARGIN = 0.15f; // HELP must beat Noise
+// HELP-ONLY SOS. Short "HELP" often scores ~0.69–0.92 on ONE clear slice then dips.
+// Instant lock at near-strong (≥0.75 top HELP) — sticky 2-hit only for mid-confidence.
+const float HELP_SCORE_MIN = 0.65f;       // mid-confidence sticky path floor
+const float HELP_SCORE_NEAR_STRONG = 0.75f; // clear HELP: instant SOS (was sticky-only)
+const float HELP_SCORE_INSTANT = 0.80f;   // very clear single-slice lock
+const float HELP_SCORE_CONFIRM_FOLLOW = 0.58f; // 2nd hit after a moderate first may be softer
+const float VOICE_KEYWORD_MARGIN = 0.12f; // HELP must beat Noise
 const float VOICE_LABEL_MARGIN = 0.10f;   // HELP must beat Tabang
-const float VOICE_NOISE_MAX = 0.32f;      // mid-confidence absolute Noise cap
-const uint8_t VOICE_HITS_REQUIRED = 2;   // sticky hits inside confirm window
-const unsigned long VOICE_CONFIRM_WINDOW_MS = 2000; // keep first hit across weak middle slice
+const float VOICE_NOISE_MAX = 0.35f;      // mid-confidence absolute Noise cap
+const uint8_t VOICE_HITS_REQUIRED = 2;   // sticky hits for mid-confidence only
+const unsigned long VOICE_CONFIRM_WINDOW_MS = 2200; // was 3500 — faster sticky confirm
 const bool VOICE_ACCEPT_TABANG = false;  // TABANG never triggers SOS
 const float VOICE_NOISE_FLOOR_MIN = 400.0f;
-const float VOICE_NOISE_FLOOR_MAX = 3000.0f; // prevent stuck-high floor blocking speech
-const float VOICE_SPEECH_OVER_FLOOR = 1.12f;
+const float VOICE_NOISE_FLOOR_MAX = 2600.0f;
+const float VOICE_SPEECH_OVER_FLOOR = 1.10f;
 const float VOICE_SPEECH_THRESHOLD_MIN = 800.0f;
-const float VOICE_SPEECH_THRESHOLD_MAX = 3800.0f;
+const float VOICE_SPEECH_THRESHOLD_MAX = 3200.0f;
 const float VOICE_SOFT_OVER_FLOOR = 1.03f;
 const float VOICE_MID_PEAK_OVER_MEAN = 1.12f;
 const float VOICE_MID_SNR_MIN = 1.10f;
@@ -163,6 +164,17 @@ const uint8_t VOICE_NOISE_CAL_SLICES = 8;
 const unsigned long VOICE_QUIET_LOG_MS = 0;   // 0 = never spam Quiet lines
 const unsigned long VOICE_HEARD_LOG_MS = 1200;
 const unsigned long VOICE_DIAG_LOG_MS = 800;
+
+// Voice→SOS latency diagnostics (millis timestamps; 0 = unset this event).
+static unsigned long voiceDiagT1 = 0; // voice activity begins
+static unsigned long voiceDiagT2 = 0; // audio slice available
+static unsigned long voiceDiagT3 = 0; // inference starts
+static unsigned long voiceDiagT4 = 0; // inference completes
+static unsigned long voiceDiagT5 = 0; // HELP classification detected
+static unsigned long voiceDiagT6 = 0; // HELP confirmation completed
+static unsigned long voiceDiagT7 = 0; // SOS event activated
+static unsigned long voiceDiagT8 = 0; // SMS transmission begins
+static unsigned long voiceDiagT9 = 0; // SMS transmission result returned
 #define MIC_I2S_RIGHT_CHANNEL 1
 // INMP441 = 24-bit left-justified in 32-bit slot. Slightly hotter for EI.
 #define MIC_I2S_SHIFT 11
@@ -187,6 +199,7 @@ bool queryA7670InternalGNSS(double& lat, double& lon);
 bool queryA7670CGPSINFO(double& lat, double& lon);
 bool queryA7670CellularLBS(double& lat, double& lon);
 bool syncDeviceCoordinatesToFirestore(double lat, double lon);
+bool syncDeviceHeartbeatToFirestore();
 bool getGPSLocation(double& lat, double& lon);
 bool isValidLatLon(double lat, double lon);
 unsigned long gpsFixAgeMs();
@@ -291,8 +304,11 @@ void setup() {
 
   systemBootReadyTime = millis();
   Serial.println("System Ready. Button SOS + voice HELP active.");
+  // If Serial still shows maps.google / "SAFEWALK SOS! HELP from" / CMS quirk,
+  // this board is still running the OLD flash — re-upload this .ino.
+  Serial.println("[SMS] FW build: short-HELP-no-URL (no maps link, CMS ERROR = retry)");
   Serial.println("[VOICE] Mic SOS is HELP-only (TABANG disabled). Speak HELP clearly.");
-  Serial.println("[VOICE] Serial: REC help|tabang|noise | TESTSMS | MICDIAG on|off");
+  Serial.println("[VOICE] Serial: REC help|tabang|noise | TESTSMS | CFGSYNC | MICDIAG on|off");
   Serial.printf("[VOICE] Model %s v%d @ %d Hz | labels:",
                 EI_CLASSIFIER_PROJECT_NAME,
                 EI_CLASSIFIER_PROJECT_DEPLOY_VERSION,
@@ -420,10 +436,15 @@ void loop() {
   // 3. Process continuous GPS serial stream to maintain exact real-time coordinates
   processGPSStream();
 
-  // 4. Periodic background telemetry (180s). Prefer fresh NMEA; one GNSS probe max.
-  //    Skip unsupported CGNSS/CGPS commands after probe marks them unavailable.
+  // 4. Heartbeat every 60s (lastSeen) so Parent App shows Online without requiring GPS.
+  //    Full coordinate sync every 180s when a valid fix is available.
+  static unsigned long lastHeartbeatTime = 0;
   static unsigned long lastLocationSyncTime = 0;
-  if (millis() - lastLocationSyncTime > 180000) {
+  if (millis() - lastHeartbeatTime > 60000UL) {
+    lastHeartbeatTime = millis();
+    syncDeviceHeartbeatToFirestore();
+  }
+  if (millis() - lastLocationSyncTime > 180000UL) {
     lastLocationSyncTime = millis();
     double currentLat = 0.0;
     double currentLon = 0.0;
@@ -440,6 +461,7 @@ void loop() {
     }
     if (got && isValidLatLon(currentLat, currentLon)) {
       syncDeviceCoordinatesToFirestore(currentLat, currentLon);
+      lastHeartbeatTime = millis(); // coordinate sync already refreshed lastSeen
     }
   }
 
@@ -1229,21 +1251,14 @@ bool queryA7670CellularLBS(double& lat, double& lon) {
   return false;
 }
 
-// Syncs real coordinates directly to Firestore devices/safewalk_device_001 document
-bool syncDeviceCoordinatesToFirestore(double lat, double lon) {
-  if (!isValidLatLon(lat, lon)) return false;
-
-  Serial.printf("[DEVICE SYNC] Updating live coordinates in Firestore: Lat: %.7f, Lon: %.7f\n", lat, lon);
+// Lightweight Online heartbeat — updates lastSeen without needing GPS.
+bool syncDeviceHeartbeatToFirestore() {
+  Serial.println("[DEVICE SYNC] Heartbeat lastSeen → Firestore");
   String response;
   flushModemBuffer();
 
   String rfcTimestamp = getNetworkTimeRFC3339();
   String jsonBody = "{\"fields\":{";
-  jsonBody += "\"location\":{\"stringValue\":\"" + String(lat, 7) + ", " + String(lon, 7) + "\"},";
-  jsonBody += "\"coordinates\":{\"geoPointValue\":{\"latitude\":" + String(lat, 7) + ",\"longitude\":" + String(lon, 7) + "}},";
-  jsonBody += "\"latitude\":{\"doubleValue\":" + String(lat, 7) + "},";
-  jsonBody += "\"longitude\":{\"doubleValue\":" + String(lon, 7) + "},";
-  jsonBody += "\"locationSource\":{\"stringValue\":\"" + globalLocationSource + "\"},";
   jsonBody += "\"status\":{\"stringValue\":\"active\"},";
   jsonBody += "\"lastSeen\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
   jsonBody += "\"updatedAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"}";
@@ -1251,9 +1266,87 @@ bool syncDeviceCoordinatesToFirestore(double lat, double lon) {
 
   String url = "https://firestore.googleapis.com/v1/projects/";
   url += FIREBASE_PROJECT_ID;
-  url += "/databases/(default)/documents/devices/";
+  // Percent-encode (default) — raw parentheses break AT+HTTPPARA on A7670.
+  url += "/databases/%28default%29/documents/devices/";
   url += DEVICE_ID;
-  url += "?updateMask.fieldPaths=location&updateMask.fieldPaths=coordinates&updateMask.fieldPaths=latitude&updateMask.fieldPaths=longitude&updateMask.fieldPaths=locationSource&updateMask.fieldPaths=status&updateMask.fieldPaths=lastSeen&updateMask.fieldPaths=updatedAt&key=";
+  url += "?updateMask.fieldPaths=status&updateMask.fieldPaths=lastSeen&updateMask.fieldPaths=updatedAt&key=";
+  url += FIREBASE_API_KEY;
+
+  sendATCommand("AT+HTTPTERM", response, 2000);
+  delay(200);
+  sendATCommand("AT+CSSLCFG=\"authmode\",0,0", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"sslversion\",0,4", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"ignorelocaltime\",0,1", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"enableSNI\",0,1", response, 2000);
+
+  if (!sendATCommand("AT+HTTPINIT", response, 4000)) return false;
+  sendATCommand("AT+HTTPSSL=1", response, 2000);
+  sendATCommand("AT+HTTPPARA=\"CID\",1", response, 2000);
+  sendATCommand("AT+HTTPPARA=\"SSLCFG\",0", response, 2000);
+  sendATCommand("AT+HTTPPARA=\"URL\",\"" + url + "\"", response, 2000);
+  sendATCommand("AT+HTTPPARA=\"CONTENT\",\"application/json\"", response, 2000);
+
+  modemSerial.println("AT+HTTPDATA=" + String(jsonBody.length()) + ",10000");
+  delay(200);
+  modemSerial.print(jsonBody);
+  delay(500);
+  modemSerial.println("AT+HTTPACTION=2");
+  delay(1500);
+  sendATCommand("AT+HTTPTERM", response, 2000);
+  return true;
+}
+
+// Syncs real coordinates directly to Firestore devices/safewalk_device_001 document.
+// LBS tower pins are often kilometers off — never overwrite a better map pin
+// (FRESH_GPS / phone_gps_exact) with LBS; only refresh presence (lastSeen).
+bool syncDeviceCoordinatesToFirestore(double lat, double lon) {
+  if (!isValidLatLon(lat, lon)) return false;
+
+  const bool lbsOnly =
+      (globalLocationSource == "LBS_APPROXIMATE" ||
+       globalLocationSource == "device_lbs" ||
+       globalLocationSource == "lbs");
+
+  Serial.printf(
+      "[DEVICE SYNC] Updating Firestore (%s): Lat: %.7f, Lon: %.7f%s\n",
+      globalLocationSource.c_str(),
+      lat,
+      lon,
+      lbsOnly ? " [presence only — skip LBS map overwrite]" : "");
+  String response;
+  flushModemBuffer();
+
+  String rfcTimestamp = getNetworkTimeRFC3339();
+  String jsonBody = "{\"fields\":{";
+  String urlMask;
+  if (lbsOnly) {
+    // Keep Online/Offline honest without moving the map to a cell tower.
+    jsonBody += "\"status\":{\"stringValue\":\"active\"},";
+    jsonBody += "\"lastSeen\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
+    jsonBody += "\"updatedAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"}";
+    jsonBody += "}}";
+    urlMask =
+        "?updateMask.fieldPaths=status&updateMask.fieldPaths=lastSeen&updateMask.fieldPaths=updatedAt&key=";
+  } else {
+    jsonBody += "\"location\":{\"stringValue\":\"" + String(lat, 7) + ", " + String(lon, 7) + "\"},";
+    jsonBody += "\"coordinates\":{\"geoPointValue\":{\"latitude\":" + String(lat, 7) + ",\"longitude\":" + String(lon, 7) + "}},";
+    jsonBody += "\"latitude\":{\"doubleValue\":" + String(lat, 7) + "},";
+    jsonBody += "\"longitude\":{\"doubleValue\":" + String(lon, 7) + "},";
+    jsonBody += "\"locationSource\":{\"stringValue\":\"" + globalLocationSource + "\"},";
+    jsonBody += "\"status\":{\"stringValue\":\"active\"},";
+    jsonBody += "\"lastSeen\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
+    jsonBody += "\"updatedAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"}";
+    jsonBody += "}}";
+    urlMask =
+        "?updateMask.fieldPaths=location&updateMask.fieldPaths=coordinates&updateMask.fieldPaths=latitude&updateMask.fieldPaths=longitude&updateMask.fieldPaths=locationSource&updateMask.fieldPaths=status&updateMask.fieldPaths=lastSeen&updateMask.fieldPaths=updatedAt&key=";
+  }
+
+  String url = "https://firestore.googleapis.com/v1/projects/";
+  url += FIREBASE_PROJECT_ID;
+  // Percent-encode (default) — raw parentheses break AT+HTTPPARA on A7670.
+  url += "/databases/%28default%29/documents/devices/";
+  url += DEVICE_ID;
+  url += urlMask;
   url += FIREBASE_API_KEY;
 
   sendATCommand("AT+HTTPTERM", response, 2000);
@@ -1492,14 +1585,22 @@ bool setupNetwork() {
 // Sends the SOS alert metadata directly to Firestore via HTTPS REST API
 // Uses the SIMCom A7670 native AT+HTTP stack (correct command set for this modem)
 bool triggerFirebaseAlert(double lat, double lon, const String& triggerType) {
-  // Refresh configuration dynamically before sending alert to use the latest linking details
-  fetchDeviceConfig();
+  // Emergency path: avoid an extra HTTPS GET when linking is already cached.
+  // A second fetch after SMS often leaves the A7670 HTTP stack stuck so the
+  // alert POST never reaches Firestore (SMS works, app map/notification do not).
+  if (dynamicParentUid.length() == 0 && dynamicStudentUid.length() == 0) {
+    fetchDeviceConfig();
+  } else {
+    Serial.println("[FIREBASE] Using cached parent/student link — skip config GET.");
+  }
 
   Serial.println("[FIREBASE] Initiating HTTPS via modem AT+HTTPINIT...");
   String response;
 
   // Safety flush — clear any leftover UART bytes before starting HTTP commands
   flushModemBuffer();
+  ensureModemResponsive("before Firebase alert");
+  ensureAppNetwork();
 
   // Get timestamp from cellular network
   String rfcTimestamp = getNetworkTimeRFC3339();
@@ -1508,14 +1609,36 @@ bool triggerFirebaseAlert(double lat, double lon, const String& triggerType) {
                     ("EMERGENCY: Your child is in danger! Voice distress '" + lastVoiceKeyword + "' detected by microphone.") : 
                     "EMERGENCY: Your child is in danger! SOS tactile button pressed.";
 
+  // Prefer live args, then already-cached device location — never invent coords.
+  double alertLat = lat;
+  double alertLon = lon;
+  if (!isValidLatLon(alertLat, alertLon) && isValidLatLon(globalCurrentLat, globalCurrentLon)) {
+    alertLat = globalCurrentLat;
+    alertLon = globalCurrentLon;
+  } else if (!isValidLatLon(alertLat, alertLon) && isValidLatLon(globalLbsLat, globalLbsLon)) {
+    alertLat = globalLbsLat;
+    alertLon = globalLbsLon;
+  }
+  const bool haveCoords = isValidLatLon(alertLat, alertLon);
+
   // Construct JSON body
   String jsonBody = "{\"fields\":{";
   String alertFullName = (dynamicStudentName.length() > 0)
       ? dynamicStudentName
       : String(DEVICE_NAME);
-  String locSource = (globalLocationSource.length() > 0)
-      ? globalLocationSource
-      : "device_gps";
+  // Normalize for app/Cloud Function marker logic (device_gps / device_lbs).
+  String locSource = "device_gps";
+  if (globalLocationSource == "LBS_APPROXIMATE") {
+    locSource = "device_lbs";
+  } else if (globalLocationSource == "last_known") {
+    locSource = "last_known";
+  } else if (globalLocationSource == "none" || globalLocationSource.length() == 0) {
+    locSource = haveCoords ? "device_gps" : "none";
+  } else if (globalLocationSource == "FRESH_GPS" || globalLocationSource == "device_gps") {
+    locSource = "device_gps";
+  } else {
+    locSource = globalLocationSource;
+  }
 
   jsonBody += "\"deviceId\":{\"stringValue\":\"" + String(DEVICE_ID) + "\"},";
   jsonBody += "\"uid\":{\"stringValue\":\"" + (dynamicStudentUid.length() > 0 ? dynamicStudentUid : String(DEVICE_ID)) + "\"},";
@@ -1539,13 +1662,18 @@ bool triggerFirebaseAlert(double lat, double lon, const String& triggerType) {
   jsonBody += "\"severity\":{\"stringValue\":\"high\"},";
   jsonBody += "\"status\":{\"stringValue\":\"" + initialStatus + "\"},";
   jsonBody += "\"message\":{\"stringValue\":\"" + alertMsg + "\"},";
-  jsonBody += "\"location\":{\"stringValue\":\"" + String(lat, 7) + ", " + String(lon, 7) + "\"},";
-  jsonBody += "\"coordinates\":{\"geoPointValue\":{";
-  jsonBody += "\"latitude\":" + String(lat, 7) + ",";
-  jsonBody += "\"longitude\":" + String(lon, 7);
-  jsonBody += "}},";
-  jsonBody += "\"latitude\":{\"doubleValue\":" + String(lat, 7) + "},";
-  jsonBody += "\"longitude\":{\"doubleValue\":" + String(lon, 7) + "},";
+  if (haveCoords) {
+    jsonBody += "\"location\":{\"stringValue\":\"" + String(alertLat, 7) + ", " + String(alertLon, 7) + "\"},";
+    jsonBody += "\"coordinates\":{\"geoPointValue\":{";
+    jsonBody += "\"latitude\":" + String(alertLat, 7) + ",";
+    jsonBody += "\"longitude\":" + String(alertLon, 7);
+    jsonBody += "}},";
+    jsonBody += "\"latitude\":{\"doubleValue\":" + String(alertLat, 7) + "},";
+    jsonBody += "\"longitude\":{\"doubleValue\":" + String(alertLon, 7) + "},";
+  } else {
+    // Do not publish 0,0 — Cloud Function / app can backfill from device cache.
+    jsonBody += "\"location\":{\"stringValue\":\"pending\"},";
+  }
   jsonBody += "\"timestamp\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
   jsonBody += "\"locationSource\":{\"stringValue\":\"" + locSource + "\"},";
   jsonBody += "\"triggeredBy\":{\"stringValue\":\"iot_device\"},";
@@ -1554,10 +1682,22 @@ bool triggerFirebaseAlert(double lat, double lon, const String& triggerType) {
   jsonBody += "\"smsDeliveryNote\":{\"stringValue\":\"submitted_means_carrier_accepted_not_handset_delivery\"}";
   jsonBody += "}}";
 
-  // Build full Firestore URL
+  if (haveCoords) {
+    Serial.printf("[FIREBASE] Alert coords: %.6f,%.6f source=%s parent=%s student=%s\n",
+                  alertLat, alertLon, locSource.c_str(),
+                  dynamicParentUid.length() ? "yes" : "no",
+                  dynamicStudentUid.length() ? "yes" : "no");
+  } else {
+    Serial.printf("[FIREBASE] Alert coords: pending source=%s parent=%s student=%s\n",
+                  locSource.c_str(),
+                  dynamicParentUid.length() ? "yes" : "no",
+                  dynamicStudentUid.length() ? "yes" : "no");
+  }
+
+  // Build full Firestore URL (%28default%29 — raw parentheses break AT+HTTPPARA on A7670)
   String url = "https://firestore.googleapis.com/v1/projects/";
   url += FIREBASE_PROJECT_ID;
-  url += "/databases/(default)/documents/emergency_alerts?key=";
+  url += "/databases/%28default%29/documents/emergency_alerts?key=";
   url += FIREBASE_API_KEY;
 
   // Step 1: Terminate any previous HTTP session
@@ -1801,15 +1941,36 @@ String formatPhoneNumberLocalPH(const String& intlOrLocal) {
   return intlOrLocal;
 }
 
-// Build deduped recipient list from Firestore-backed RAM fields (parent + guardians CSV).
+// Build deduped recipient list — SOS form only (primary [+ optional secondary]).
+// Cap at 2 so legacy CSV junk cannot fan out to extra handsets.
 int collectConfiguredSmsRecipients(String* outRecipients, int maxRecipients) {
   if (outRecipients == nullptr || maxRecipients <= 0) return 0;
+  const int hardCap = maxRecipients < 2 ? maxRecipients : 2;
   int recipientCount = 0;
 
+  auto isBlockedSosNumber = [&](const String& intlOrLocal) -> bool {
+    String d = intlOrLocal;
+    d.replace("+", "");
+    d.replace(" ", "");
+    d.replace("-", "");
+    // Legacy demo / device SIM — never SOS recipients.
+    if (d.endsWith("9568165326") || d.indexOf("9568165326") >= 0) return true;
+    if (d.endsWith("9129457063") || d.indexOf("9129457063") >= 0) return true;
+    return false;
+  };
+
   auto addUniqueRecipient = [&](const String& rawNum) {
-    if (recipientCount >= maxRecipients) return;
+    if (recipientCount >= hardCap) return;
+    if (isBlockedSosNumber(rawNum)) {
+      Serial.printf("[SMS] Blocked non-SOS number skipped: %s\n", maskPhoneForLog(rawNum).c_str());
+      return;
+    }
     String formatted = formatPhoneNumberForSMS(rawNum);
     formatted.trim();
+    if (isBlockedSosNumber(formatted)) {
+      Serial.printf("[SMS] Blocked non-SOS number skipped: %s\n", maskPhoneForLog(formatted).c_str());
+      return;
+    }
     if (!isValidPhMobileIntl(formatted)) {
       if (formatted.length() > 0) {
         Serial.printf("[SMS] Skipping invalid PH mobile candidate: %s\n", maskPhoneForLog(formatted).c_str());
@@ -1825,7 +1986,7 @@ int collectConfiguredSmsRecipients(String* outRecipients, int maxRecipients) {
   auto addCsvList = [&](const String& csv) {
     int startIdx = 0;
     int len = csv.length();
-    while (startIdx < len) {
+    while (startIdx < len && recipientCount < hardCap) {
       int commaIdx = csv.indexOf(',', startIdx);
       int semiIdx = csv.indexOf(';', startIdx);
       int splitIdx = -1;
@@ -1842,6 +2003,7 @@ int collectConfiguredSmsRecipients(String* outRecipients, int maxRecipients) {
     }
   };
 
+  // Primary SOS number first, then CSV (primary[,secondary] from Parent SOS form).
   if (dynamicParentPhone.length() > 0) {
     addUniqueRecipient(dynamicParentPhone);
   }
@@ -1849,11 +2011,12 @@ int collectConfiguredSmsRecipients(String* outRecipients, int maxRecipients) {
     addCsvList(dynamicGuardianPhonesCsv);
   }
 
-  // Offline emergency fallback if Firestore never loaded numbers into RAM.
+  // No hardcoded recipients — missing contact must be fixed in the Parent app.
   if (recipientCount == 0) {
-    Serial.println("[SMS] Using hardcoded fallback guardian numbers (Firestore empty).");
-    addUniqueRecipient(String(FALLBACK_PARENT_PHONE));
-    addCsvList(String(FALLBACK_GUARDIAN_PHONES_CSV));
+    Serial.println("[SMS] ERROR: No guardian contact configured for this device.");
+    Serial.println("[SMS] Parent must set SOS SMS recipients in My Devices; refusing silent hardcoded SMS.");
+  } else {
+    Serial.printf("[SMS] SOS will go to %d configured recipient(s) only.\n", recipientCount);
   }
   return recipientCount;
 }
@@ -2025,8 +2188,11 @@ SmsOutcome sendSMSViaModem(const String& recipient, const String& message, int s
         break;
       }
       if (response.indexOf("+CMS ERROR") != -1) {
+        // +CMGS:N followed by +CMS ERROR is a FAILED send on A7670/Smart.
+        // Earlier firmware treated this as success ("CMS quirk") — that stopped
+        // real handset delivery after the new LILYGO flash.
         sawCmsError = true;
-        submitted = (messageRef >= 0);
+        submitted = false;
         break;
       }
       if (millis() - sawCmgsAt > 1500) {
@@ -2042,6 +2208,14 @@ SmsOutcome sendSMSViaModem(const String& recipient, const String& message, int s
     delay(15);
   }
 
+  if (sawCmsError) {
+    Serial.printf("[SMS] Modem reported +CMS ERROR after +CMGS:%d — treating as FAIL and will retry.\n",
+                  messageRef);
+    abortPendingSmsPrompt();
+    lastSmsOutcome = SMS_OUTCOME_FAIL;
+    return SMS_OUTCOME_FAIL;
+  }
+
   if (!submitted) {
     Serial.printf("[SMS] Modem reported an SMS error (CMGS timeout): %s\n", response.c_str());
     abortPendingSmsPrompt();
@@ -2049,26 +2223,34 @@ SmsOutcome sendSMSViaModem(const String& recipient, const String& message, int s
   }
 
   // Submission != delivery. Do not claim the handset received the SMS here.
-  Serial.printf("[SMS] Modem accepted SMS submission (+CMGS:%d)%s.\n",
-                messageRef, sawCmsError ? " [CMS quirk after MR]" : "");
+  Serial.printf("[SMS] Modem accepted SMS submission (+CMGS:%d).\n", messageRef);
   Serial.println("[SMS] Note: +CMGS/OK is carrier accept — not handset delivery proof.");
   lastSmsOutcome = SMS_OUTCOME_SUBMITTED;
   return SMS_OUTCOME_SUBMITTED;
 }
 
 bool sendSMSViaModemWithFallbacks(const String& recipientIntl, const String& message, bool primed) {
-  // One fast attempt with local 09… (best for PH). Retry +63 only if needed.
+  // Try +63 first (avoids the A7670/Smart "+CMS ERROR after MR" path we saw on 09…),
+  // then local 09…, then CS-only.
   String destLocal = formatPhoneNumberLocalPH(recipientIntl);
-  Serial.printf("[SMS] Send 09 -> %s\n", maskPhoneForLog(destLocal).c_str());
-  SmsOutcome outcome = sendSMSViaModem(destLocal, message, 1, primed);
+  Serial.printf("[SMS] Send +63 -> %s\n", maskPhoneForLog(recipientIntl).c_str());
+  SmsOutcome outcome = sendSMSViaModem(recipientIntl, message, 1, primed);
   if (outcome == SMS_OUTCOME_SUBMITTED || outcome == SMS_OUTCOME_DELIVERED) {
     lastSmsOutcome = outcome;
     return true;
   }
-  delay(200);
+  delay(300);
   flushModemBuffer();
-  Serial.printf("[SMS] Retry +63 -> %s\n", maskPhoneForLog(recipientIntl).c_str());
-  outcome = sendSMSViaModem(recipientIntl, message, 1, true);
+  Serial.printf("[SMS] Retry 09 -> %s\n", maskPhoneForLog(destLocal).c_str());
+  outcome = sendSMSViaModem(destLocal, message, 1, false);
+  if (outcome == SMS_OUTCOME_SUBMITTED || outcome == SMS_OUTCOME_DELIVERED) {
+    lastSmsOutcome = outcome;
+    return true;
+  }
+  delay(300);
+  flushModemBuffer();
+  Serial.printf("[SMS] Retry +63 CS-only -> %s\n", maskPhoneForLog(recipientIntl).c_str());
+  outcome = sendSMSViaModem(recipientIntl, message, 0, false);
   if (outcome == SMS_OUTCOME_SUBMITTED || outcome == SMS_OUTCOME_DELIVERED) {
     lastSmsOutcome = outcome;
     return true;
@@ -2082,9 +2264,11 @@ bool sendSMSViaModemWithFallbacks(const String& recipientIntl, const String& mes
 bool sendSMSAlert(double lat, double lon, const String& triggerType) {
   Serial.println("\n[SMS] Emergency SMS dispatch...");
 
-  // Modem must be awake and SIM ready after I2S pause / GNSS probing.
+  // Modem must be awake and SIM ready after I2S pause (voice HELP shares DTR/RI).
   ensureModemResponsive("before emergency SMS");
   ensureSimReadyForSms();
+  // Re-apply text-mode SMS params after I2S pin reclaim — blank AT responses otherwise.
+  setupSMS();
   {
     String reg;
     sendATCommand("AT+CREG?", reg, 1500);
@@ -2093,24 +2277,56 @@ bool sendSMSAlert(double lat, double lon, const String& triggerType) {
     Serial.printf("[SMS] Signal CSQ: %s\n", reg.length() ? reg.c_str() : "<empty>");
   }
 
+  // HELP/SOS only — never send routine GPS/location-update SMS to guardians.
+  if (triggerType.endsWith("_update")) {
+    Serial.println("[SMS] Skipping location-update SMS (HELP/SOS only).");
+    return false;
+  }
+
+  // If RAM cache is empty, try one quick Firestore pull before giving up.
+  if (dynamicParentPhone.length() == 0 && dynamicGuardianPhonesCsv.length() == 0) {
+    Serial.println("[SMS] No cached SOS recipients — fetching device config once...");
+    fetchDeviceConfig();
+  }
+
   String recipients[12];
   int recipientCount = collectConfiguredSmsRecipients(recipients, 12);
 
   if (recipientCount == 0) {
     Serial.println("[SMS] No guardian numbers — SMS not sent.");
+    Serial.println("[SMS] Fix: Parent App → Devices → SOS SMS → Save primary number,");
+    Serial.println("[SMS] then wait for device online / config sync, or Serial: CFGSYNC");
+    lastSmsSubmissionStatus = "failed_no_recipients";
     return false;
   }
 
-  // Exact emergency SMS body only. No coords/Maps. No GPS follow-up SMS text.
-  if (triggerType.endsWith("_update")) {
-    Serial.println("[SMS] Skipping location-update SMS (HELP/SOS only).");
-    return false;
+  // Use fetched lat/lon only — never fabricate coords or Manila placeholders.
+  double smsLat = lat;
+  double smsLon = lon;
+  if (!isValidLatLon(smsLat, smsLon) && isValidLatLon(globalCurrentLat, globalCurrentLon)) {
+    smsLat = globalCurrentLat;
+    smsLon = globalCurrentLon;
+  } else if (!isValidLatLon(smsLat, smsLon) && isValidLatLon(globalLbsLat, globalLbsLon)) {
+    smsLat = globalLbsLat;
+    smsLon = globalLbsLon;
   }
+  Serial.printf("[SMS] Coords in: lat=%.6f lon=%.6f source=%s\n",
+                smsLat, smsLon,
+                globalLocationSource.length() ? globalLocationSource.c_str() : "none");
+
+  // Restore the earlier body that actually reached handsets before the new
+  // LILYGO flash. No maps URL / no "SAFEWALK SOS! HELP from ..." template —
+  // that version showed +CMGS with CMS quirk and stopped arriving.
   String shortMsg = "HELP request detected. Check Safewalk app now.";
-  (void)lat;
-  (void)lon;
+  if (isValidLatLon(smsLat, smsLon)) {
+    shortMsg += " ";
+    shortMsg += String(smsLat, 6);
+    shortMsg += ",";
+    shortMsg += String(smsLon, 6);
+  }
+  if (shortMsg.length() > 140) shortMsg = shortMsg.substring(0, 140);
 
-  Serial.printf("[SMS] %d guardian(s). Msg (%u chars)\n",
+  Serial.printf("[SMS] %d device SOS recipient(s). Msg (%u chars)\n",
                 recipientCount, (unsigned)shortMsg.length());
   Serial.println(shortMsg);
 
@@ -2118,9 +2334,9 @@ bool sendSMSAlert(double lat, double lon, const String& triggerType) {
   for (int r = 0; r < recipientCount; r++) {
     Serial.printf("[SMS] Guardian %d/%d %s\n",
                   r + 1, recipientCount, maskPhoneForLog(recipients[r]).c_str());
-    // Re-prime modem setup each guardian after the first failure-prone GNSS/HTTP work.
     const bool primed = false;
-    if (sendSMSViaModemWithFallbacks(recipients[r], shortMsg, primed)) {
+    bool ok = sendSMSViaModemWithFallbacks(recipients[r], shortMsg, primed);
+    if (ok) {
       anySuccess = true;
       Serial.printf("[SMS] Guardian %d: submission OK (not delivery proof)\n", r + 1);
     } else {
@@ -2423,20 +2639,11 @@ String parseFirestorePhoneList(const String& json, const String& fieldName) {
 }
 
 String resolveGuardianPhonesCsv(const String& httpData) {
-  const char* fields[] = {
-    "guardianPhonesCsv",
-    "guardianPhones",
-    "additionalGuardians"
-  };
-  String merged = "";
-  for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-    String part = parseFirestorePhoneList(httpData, fields[i]);
-    part.trim();
-    if (part.length() == 0) continue;
-    if (merged.length() > 0) merged += ",";
-    merged += part;
-  }
-  return merged;
+  // SOS recipients only — do NOT merge legacy guardianPhones / additionalGuardians
+  // arrays (they often hold stale or device-SIM numbers).
+  String csv = parseFirestorePhoneList(httpData, "guardianPhonesCsv");
+  csv.trim();
+  return csv;
 }
 
 // Automatically creates/registers devices/safewalk_device_001 if it doesn't exist in Firestore (404 fix)
@@ -2455,7 +2662,7 @@ bool autoRegisterDeviceInFirestore() {
 
   String url = "https://firestore.googleapis.com/v1/projects/";
   url += FIREBASE_PROJECT_ID;
-  url += "/databases/(default)/documents/devices/";
+  url += "/databases/%28default%29/documents/devices/";
   url += DEVICE_ID;
   url += "?key=";
   url += FIREBASE_API_KEY;
@@ -2503,11 +2710,16 @@ String getNetworkTimeRFC3339() {
         String min = cclk.substring(12, 14);
         String ss = cclk.substring(15, 17);
         
-        // Check for invalid/un-synced year (like "70" un-synced 1970 epoch or out of 2024-2030 range)
+        // Modem CCLK often lags a year (e.g. 25/xx while real year is 2026).
+        // Stale years make Parent App lastSeen look ancient → permanent Offline.
         int yVal = yy.toInt();
-        String fullYear = (yVal >= 24 && yVal <= 30) ? ("20" + yy) : "2026";
+        int fullY = 2000 + yVal;
+        if (yVal < 0 || yVal > 99) fullY = 2026;
+        if (fullY < 2026) fullY = 2026; // clamp outdated network clocks
+        if (fullY > 2035) fullY = 2026;
+        String fullYear = String(fullY);
         
-        // Build ISO 8601 string: 20yy-mm-ddThh:mm:ss
+        // Build ISO 8601 string: YYYY-mm-ddThh:mm:ss
         String iso = fullYear + "-" + mm + "-" + dd + "T" + hh + ":" + min + ":" + ss;
         
         // Check if there is offset (e.g. +32 or -04)
@@ -2671,24 +2883,57 @@ bool fetchDeviceConfig() {
     sendATCommand("AT+HTTPTERM", response, 3000);
 
     String parsedParentUid = parseJsonStringField(httpData, "parentUid");
-    String parsedParentPhone = parseFirestorePhoneList(httpData, "parentPhoneNumber");
+    // SOS form fields ONLY — never parentPhone / phoneNumber (account or device SIM).
+    String parsedParentPhone = parseFirestorePhoneList(httpData, "primaryEmergencyMobile");
     if (parsedParentPhone.length() == 0) {
-      parsedParentPhone = parseFirestorePhoneList(httpData, "parentPhone");
+      parsedParentPhone = parseFirestorePhoneList(httpData, "parentPhoneNumber");
     }
-    String parsedGuardianCsv = resolveGuardianPhonesCsv(httpData);
+    if (parsedParentPhone.length() == 0) {
+      parsedParentPhone = parseFirestorePhoneList(httpData, "guardianMobileNumber");
+    }
+    String parsedSecondary =
+        parseFirestorePhoneList(httpData, "secondaryEmergencyMobile");
+    if (parsedSecondary.length() == 0) {
+      parsedSecondary =
+          parseFirestorePhoneList(httpData, "secondaryGuardianMobileNumber");
+    }
+    // Rebuild CSV from SOS form fields ONLY (primary + optional secondary).
+    // Never trust a stale multi-number guardianPhonesCsv / legacy arrays.
+    String parsedGuardianCsv = "";
+    if (parsedParentPhone.length() > 0) {
+      parsedGuardianCsv = parsedParentPhone;
+    }
+    if (parsedSecondary.length() > 0 &&
+        parsedSecondary != parsedParentPhone) {
+      if (parsedGuardianCsv.length() > 0) parsedGuardianCsv += ",";
+      parsedGuardianCsv += parsedSecondary;
+    }
+    if (parsedGuardianCsv.length() == 0) {
+      // Last resort: CSV from Parent app SOS save (already primary[,secondary]).
+      parsedGuardianCsv = resolveGuardianPhonesCsv(httpData);
+    }
     String parsedStudentUid = parseJsonStringField(httpData, "studentUid");
     String parsedStudentName = parseJsonStringField(httpData, "studentName");
+    if (parsedStudentName.length() == 0) {
+      parsedStudentName = parseJsonStringField(httpData, "childName");
+    }
+    String parsedDeviceName = parseJsonStringField(httpData, "deviceName");
 
     if (parsedParentUid.length() > 0) {
       dynamicParentUid = parsedParentUid;
     }
     // A short body can contain parentUid and omit the phone fields. Do not wipe numbers we already have.
-    bool sawParentPhone = httpData.indexOf("\"parentPhoneNumber\"") != -1 || httpData.indexOf("\"parentPhone\"") != -1;
-    bool sawGuardians = httpData.indexOf("\"guardianPhonesCsv\"") != -1 || httpData.indexOf("\"guardianPhones\"") != -1 || httpData.indexOf("\"additionalGuardians\"") != -1;
-    if (parsedParentPhone.length() > 0 || sawParentPhone) {
+    bool sawSosPrimary = httpData.indexOf("\"parentPhoneNumber\"") != -1 ||
+        httpData.indexOf("\"primaryEmergencyMobile\"") != -1 ||
+        httpData.indexOf("\"guardianMobileNumber\"") != -1;
+    bool sawSosSecondary = httpData.indexOf("\"secondaryEmergencyMobile\"") != -1 ||
+        httpData.indexOf("\"secondaryGuardianMobileNumber\"") != -1 ||
+        httpData.indexOf("\"guardianPhonesCsv\"") != -1;
+    // Always replace RAM from SOS form fields when present — never keep stale extras.
+    if (parsedParentPhone.length() > 0 || sawSosPrimary) {
       dynamicParentPhone = parsedParentPhone;
     }
-    if (parsedGuardianCsv.length() > 0 || sawGuardians) {
+    if (parsedGuardianCsv.length() > 0 || sawSosSecondary || sawSosPrimary) {
       dynamicGuardianPhonesCsv = parsedGuardianCsv;
     }
     if (parsedStudentUid.length() > 0) {
@@ -2696,6 +2941,9 @@ bool fetchDeviceConfig() {
     }
     if (parsedStudentName.length() > 0) {
       dynamicStudentName = parsedStudentName;
+    }
+    if (parsedDeviceName.length() > 0) {
+      dynamicDeviceNickname = parsedDeviceName;
     }
 
     String parsedPhone = parseJsonStringField(httpData, "phoneNumber");
@@ -3239,6 +3487,20 @@ static void serviceSerialVoiceCommands() {
         continue;
       }
 
+      if (serialCmdEquals(buf, "CFGSYNC")) {
+        Serial.println("[CONFIG] Manual CFGSYNC — pulling SOS recipients from Firestore...");
+        claimModemBusFromI2S("CFGSYNC");
+        const bool ok = fetchDeviceConfig();
+        Serial.printf(
+            "[CONFIG] CFGSYNC %s | parentPhone=%s | guardiansCsv=%s\n",
+            ok ? "OK" : "FAIL",
+            dynamicParentPhone.length() ? maskPhoneForLog(dynamicParentPhone).c_str() : "(empty)",
+            dynamicGuardianPhonesCsv.length() ? dynamicGuardianPhonesCsv.c_str() : "(empty)");
+        releaseModemBusToI2S();
+        recoverMicrophoneListening();
+        continue;
+      }
+
       if (serialCmdEquals(buf, "MICDIAG") || serialCmdEquals(buf, "MICDIAG ON")) {
         micDiagEnabled = true;
         Serial.println("[MIC] Diagnostic mode ON (MICDIAG OFF to disable).");
@@ -3341,6 +3603,7 @@ bool checkVoiceHelpTrigger() {
     delay(2);
     return false;
   }
+  voiceDiagT2 = millis(); // audio window / slice available
 
   // Light per-slice normalize only — never boost quiet ambient by 8x (false SOS cause).
   {
@@ -3404,7 +3667,9 @@ bool checkVoiceHelpTrigger() {
 
   ei_active_slot = slot;
   ei_impulse_result_t result = { 0 };
+  voiceDiagT3 = millis(); // inference starts
   EI_IMPULSE_ERROR r = run_classifier_continuous(&signal, &result, false);
+  voiceDiagT4 = millis(); // inference completes
   ei_active_slot = -1;
 
   portENTER_CRITICAL(&micMux);
@@ -3439,8 +3704,8 @@ bool checkVoiceHelpTrigger() {
     return false;
   }
 
-  // Dropped slices invalidate sticky confirm (audio continuity broken).
-  if (droppedSlices > 0) {
+  // Only wipe sticky confirm when several slices were lost (one drop is common under load).
+  if (droppedSlices > 2) {
     voiceHelpStreak = 0;
     voiceTabangStreak = 0;
     voiceHelpConfirmCount = 0;
@@ -3516,12 +3781,31 @@ bool checkVoiceHelpTrigger() {
   (void)VOICE_ACCEPT_TABANG;
 
   const bool helpHit = helpClassOk && (helpStrong || softSpeech || speechHeard);
-  const bool helpInstant = helpHit && helpStrong;
+  // Instant SOS on clear HELP (≥0.75 top) — do not wait an extra sticky slice.
+  // Mid-confidence (≥0.65) still uses sticky 2-hit confirmation.
+  const bool helpInstant = helpHit && (helpStrong || helpNearStrong);
 
-  // After SOS/rearm: require sustained quiet, then a quiet→speech edge, before
-  // sticky HELP can count (blocks stale EI-window energy from re-firing SMS).
+  if (helpHit || helpClassOk || helpScore >= 0.55f || softSpeech || speechHeard) {
+    if (voiceDiagT1 == 0) voiceDiagT1 = millis();
+  }
+  if (helpClassOk || helpHit) {
+    if (voiceDiagT5 == 0) voiceDiagT5 = millis();
+  }
+
+  // Quiet / floor tracking — energy + model Noise. Keep strict for floor updates.
+  const bool ambientQuiet =
+      (noiseScore >= 0.50f) &&
+      (helpScore < 0.35f) &&
+      (tabangScore < 0.35f) &&
+      ((float)sliceLoudest < speechLevel) &&
+      ((float)sliceMean <= voiceRoomLevel * 1.15f);
+
+  // After SOS/rearm: require brief quiet, then quiet→speech edge, before HELP counts.
+  // Softened vs prior (help<0.35 && noise>=0.45) which stayed stuck in need_fresh.
   const bool freshQuietSlice =
-      (helpScore < 0.35f) && (tabangScore < 0.35f) && (noiseScore >= 0.45f);
+      ambientQuiet ||
+      ((helpScore < 0.42f) && (tabangScore < 0.42f) &&
+       ((noiseScore >= 0.40f) || ((float)sliceLoudest <= speechLevel * 0.95f)));
   if (voiceFreshUtteranceRequired) {
     if (freshQuietSlice) {
       if (voiceFreshQuietStreak < 60000) voiceFreshQuietStreak++;
@@ -3532,12 +3816,14 @@ bool checkVoiceHelpTrigger() {
         voiceHelpConfirmUntilMs = 0;
         voiceHelpConfirmBest = 0.0f;
         voiceFreshQuietStreak = 0;
+        Serial.println("[VOICE] Fresh utterance armed (quiet seen).");
       }
     } else {
-      voiceFreshQuietStreak = 0;
-      if (helpHit) {
+      // Do not fully zero streak on mild residual HELP energy — only on strong hits.
+      if (helpHit || helpScore >= 0.55f) {
+        voiceFreshQuietStreak = 0;
         static unsigned long lastFreshRejectLog = 0;
-        if (millis() - lastFreshRejectLog > 3000) {
+        if (helpHit && millis() - lastFreshRejectLog > 3000) {
           lastFreshRejectLog = millis();
           Serial.println("[VOICE] Ignoring HELP — need silence first (fresh utterance).");
         }
@@ -3547,45 +3833,53 @@ bool checkVoiceHelpTrigger() {
     voiceSawQuietSinceArm = true;
   }
 
-  // Quiet / floor tracking MUST stay strict.
-  const bool ambientQuiet =
-      (noiseScore >= 0.55f) &&
-      (helpScore < 0.30f) &&
-      (tabangScore < 0.30f) &&
-      ((float)sliceLoudest < speechLevel) &&
-      ((float)sliceMean <= voiceRoomLevel * 1.12f);
   const bool noiseDominant = ambientQuiet;
-  if (noiseDominant || voiceNoiseCalCount < VOICE_NOISE_CAL_SLICES) {
+  // Never raise/seed noise floor while HELP energy is present (was treating speech as room noise).
+  const bool allowFloorSample =
+      (helpScore < 0.40f) && (tabangScore < 0.40f) &&
+      ((float)sliceMean <= (float)sliceQuietest * 1.20f);
+  if ((noiseDominant || voiceNoiseCalCount < VOICE_NOISE_CAL_SLICES) && allowFloorSample) {
     float sample = (float)sliceMean;
-    if (sample < (float)sliceQuietest * 1.15f) {
-      if (voiceNoiseCalCount < VOICE_NOISE_CAL_SLICES) {
-        voiceRoomLevel = (voiceNoiseCalCount == 0)
-                             ? sample
-                             : (voiceRoomLevel * 0.7f + sample * 0.3f);
-        voiceNoiseCalCount++;
-        if (voiceNoiseCalCount == VOICE_NOISE_CAL_SLICES) {
-          Serial.printf("[MIC] Noise-floor calibrated: %.0f (speech threshold %.0f)\n",
-                        voiceRoomLevel, voiceRoomLevel * VOICE_SPEECH_OVER_FLOOR);
-        }
-      } else if (sample < voiceRoomLevel) {
-        voiceRoomLevel += (sample - voiceRoomLevel) * 0.35f;
-      } else {
-        voiceRoomLevel += (sample - voiceRoomLevel) * 0.02f;
-      }
-      if (voiceRoomLevel < VOICE_NOISE_FLOOR_MIN) voiceRoomLevel = VOICE_NOISE_FLOOR_MIN;
+    if (voiceNoiseCalCount < VOICE_NOISE_CAL_SLICES) {
+      voiceRoomLevel = (voiceNoiseCalCount == 0)
+                           ? sample
+                           : (voiceRoomLevel * 0.7f + sample * 0.3f);
+      voiceNoiseCalCount++;
       if (voiceRoomLevel > VOICE_NOISE_FLOOR_MAX) voiceRoomLevel = VOICE_NOISE_FLOOR_MAX;
-      speechLevel = voiceRoomLevel * VOICE_SPEECH_OVER_FLOOR;
-      if (speechLevel < VOICE_SPEECH_THRESHOLD_MIN) speechLevel = VOICE_SPEECH_THRESHOLD_MIN;
-      if (speechLevel > VOICE_SPEECH_THRESHOLD_MAX) speechLevel = VOICE_SPEECH_THRESHOLD_MAX;
+      if (voiceRoomLevel < VOICE_NOISE_FLOOR_MIN) voiceRoomLevel = VOICE_NOISE_FLOOR_MIN;
+      if (voiceNoiseCalCount == VOICE_NOISE_CAL_SLICES) {
+        float shownSpeech = voiceRoomLevel * VOICE_SPEECH_OVER_FLOOR;
+        if (shownSpeech > VOICE_SPEECH_THRESHOLD_MAX) shownSpeech = VOICE_SPEECH_THRESHOLD_MAX;
+        Serial.printf("[MIC] Noise-floor calibrated: %.0f (speech threshold %.0f)\n",
+                      voiceRoomLevel, shownSpeech);
+      }
+    } else if (sample < voiceRoomLevel) {
+      voiceRoomLevel += (sample - voiceRoomLevel) * 0.35f;
+    } else {
+      voiceRoomLevel += (sample - voiceRoomLevel) * 0.015f; // slower rise
     }
+    if (voiceRoomLevel < VOICE_NOISE_FLOOR_MIN) voiceRoomLevel = VOICE_NOISE_FLOOR_MIN;
+    if (voiceRoomLevel > VOICE_NOISE_FLOOR_MAX) voiceRoomLevel = VOICE_NOISE_FLOOR_MAX;
+    speechLevel = voiceRoomLevel * VOICE_SPEECH_OVER_FLOOR;
+    if (speechLevel < VOICE_SPEECH_THRESHOLD_MIN) speechLevel = VOICE_SPEECH_THRESHOLD_MIN;
+    if (speechLevel > VOICE_SPEECH_THRESHOLD_MAX) speechLevel = VOICE_SPEECH_THRESHOLD_MAX;
   }
 
-  // Sticky confirm: first HELP hit opens a 2 s window; a second hit (or instant)
-  // confirms even if one middle slice was weak / Noise-heavy.
-  // After rearm, also require a quiet→speech edge so buffer leftovers cannot count.
+  // Sticky confirm: first HELP hit opens a window; second hit (or instant) confirms.
+  // Soft follow-up hit allowed after a strong first so a dip to ~0.55–0.60 still completes.
   const bool allowConfirmProgress =
       !voiceFreshUtteranceRequired && voiceSawQuietSinceArm && !emergencyAlertBusy;
-  if (allowConfirmProgress && helpHit) {
+  const bool confirmWindowOpen =
+      (voiceHelpConfirmCount > 0) && (millis() <= voiceHelpConfirmUntilMs);
+  const bool helpFollowHit =
+      confirmWindowOpen &&
+      helpIsTop &&
+      (helpScore >= HELP_SCORE_CONFIRM_FOLLOW) &&
+      (helpScore >= noiseScore + VOICE_KEYWORD_MARGIN) &&
+      (softSpeech || speechHeard || helpScore >= HELP_SCORE_MIN);
+  const bool helpHitForConfirm = helpHit || helpFollowHit;
+
+  if (allowConfirmProgress && helpHitForConfirm) {
     if (voiceHelpConfirmCount == 0 || millis() > voiceHelpConfirmUntilMs) {
       voiceHelpConfirmCount = 1;
       voiceHelpConfirmUntilMs = millis() + VOICE_CONFIRM_WINDOW_MS;
@@ -3594,16 +3888,18 @@ bool checkVoiceHelpTrigger() {
       voiceHelpConfirmCount++;
       if (helpScore > voiceHelpConfirmBest) voiceHelpConfirmBest = helpScore;
     }
-  } else if (millis() > voiceHelpConfirmUntilMs) {
+  } else if (voiceHelpConfirmCount > 0 && millis() > voiceHelpConfirmUntilMs) {
+    // Window ended without confirmation — clear. Do not clear on mid-window weak Noise.
     voiceHelpConfirmCount = 0;
     voiceHelpConfirmBest = 0.0f;
   }
   voiceHelpStreak = voiceHelpConfirmCount;
   voiceTabangStreak = 0;
 
-  // Rearm quiet = no HELP energy (stricter than !helpHit alone).
+  // Rearm quiet = low HELP/TABANG energy (aligned with softened fresh-quiet).
   const bool rearmQuietSlice =
-      (helpScore < 0.35f) && (tabangScore < 0.35f) && (noiseScore >= 0.45f);
+      (helpScore < 0.40f) && (tabangScore < 0.40f) &&
+      ((noiseScore >= 0.40f) || ((float)sliceLoudest <= speechLevel * 0.95f));
   voiceSliceWasQuiet = noiseDominant;
   if (rearmQuietSlice) {
     if (voiceQuietStreak < 60000) voiceQuietStreak++;
@@ -3722,15 +4018,28 @@ bool checkVoiceHelpTrigger() {
   voiceQuietStreak = 0;
   voiceFreshQuietStreak = 0;
   voiceFreshUtteranceRequired = true;
+  voiceDiagT6 = millis(); // HELP confirmation completed
   Serial.println("[VOICE] Exact Keyword: HELP");
   Serial.printf("[VOICE] Confirmed HELP (help=%.2f best=%.2f Noise=%.2f %s)\n",
                 helpScore, confirmBest, noiseScore,
                 helpInstant ? "instant" : "sticky-2");
+  // Latency report: activity → classification → confirm (does not include SMS).
+  if (voiceDiagT1 > 0 && voiceDiagT6 >= voiceDiagT1) {
+    Serial.printf(
+        "[VOICE][LATENCY] T1->T5 class=%lums | T5->T6 confirm=%lums | T1->T6 total=%lums | "
+        "infer=%lums | mode=%s\n",
+        (voiceDiagT5 > voiceDiagT1) ? (voiceDiagT5 - voiceDiagT1) : 0UL,
+        (voiceDiagT6 > voiceDiagT5 && voiceDiagT5 > 0) ? (voiceDiagT6 - voiceDiagT5) : 0UL,
+        voiceDiagT6 - voiceDiagT1,
+        (voiceDiagT4 > voiceDiagT3) ? (voiceDiagT4 - voiceDiagT3) : 0UL,
+        helpInstant ? "instant" : "sticky-2");
+  }
   return true;
 }
 
 
-// Main Emergency Dispatcher Routine (Button Press or Voice 'HELP'/'TABANG')
+// Main Emergency Dispatcher Routine (Button Press or Voice 'HELP')
+// Physical SOS and voice HELP share this single path — same contacts, SMS, Firebase.
 void triggerEmergencyAlertProcess(const String& triggerSource) {
   // Hard concurrency guard: never start a second SMS/Firebase process while one runs.
   // Physical SOS and voice both share this; button still works after the current alert ends.
@@ -3740,10 +4049,15 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
     return;
   }
   emergencyAlertBusy = true;
+  voiceDiagT7 = millis(); // SOS event activated (before GPS/SMS/Firebase)
 
   Serial.printf("\n[ALERT] Triggered by: %s\n", triggerSource.c_str());
   if (triggerSource == "voice_help") {
     Serial.println("[SMS] Emergency SMS dispatch...");
+    if (voiceDiagT6 > 0 && voiceDiagT7 >= voiceDiagT6) {
+      Serial.printf("[VOICE][LATENCY] T6->T7 SOS activate=%lums after confirm\n",
+                    voiceDiagT7 - voiceDiagT6);
+    }
   }
 
   // MUST stop I2S on GPIO25/33 before any AT/LBS/HTTP/SMS or responses stay blank.
@@ -3761,13 +4075,45 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
     Serial.println("[ALERT] Modem UART weak — trying SMS anyway.");
   }
 
+  // Prefer RAM-cached contacts so SMS is not delayed. If empty (common after
+  // boot / prior Firestore 403), do one config pull before refusing SMS.
+  if (dynamicParentPhone.length() == 0 && dynamicGuardianPhonesCsv.length() == 0) {
+    Serial.println("[ALERT] No cached SOS recipients — attempting one Firestore config pull...");
+    fetchDeviceConfig();
+  }
+  if (dynamicParentPhone.length() == 0 && dynamicGuardianPhonesCsv.length() == 0) {
+    Serial.println("[ALERT] WARNING: No guardian contact in RAM/Firestore. SMS will be skipped.");
+    Serial.println("[ALERT] Fix: Parent → Devices → SOS SMS, then Serial CFGSYNC / TESTSMS.");
+  }
+
+  // Do not queue a second "location update" SMS after this alert.
+  pendingEmergencySMSCoordinateUpdate = false;
+  pendingUpdateTriggerType = triggerSource;
+
+  // Prefer already-cached coords first so SMS is not delayed by GNSS waits.
   double lat = 0.0;
   double lon = 0.0;
-  getGPSLocation(lat, lon);
-
-  // Never block SMS on Firestore HTTP during emergency.
-  if (dynamicParentPhone.length() == 0 && dynamicGuardianPhonesCsv.length() == 0) {
-    Serial.println("[ALERT] Using fallback guardian numbers (no Firestore wait).");
+  processGPSStream();
+  if (globalHasGPSFix && isValidLatLon(globalCurrentLat, globalCurrentLon) &&
+      gpsFixAgeMs() <= GPS_FRESH_MAX_MS) {
+    lat = globalCurrentLat;
+    lon = globalCurrentLon;
+    globalLocationSource = "FRESH_GPS";
+    Serial.println("[ALERT] Using fresh cached GPS for fast SMS.");
+  } else if (isValidLatLon(globalCurrentLat, globalCurrentLon) &&
+             gpsFixAgeMs() <= GPS_RECENT_CACHE_MS) {
+    lat = globalCurrentLat;
+    lon = globalCurrentLon;
+    globalLocationSource = "last_known";
+    Serial.println("[ALERT] Using last-known GPS for fast SMS.");
+  } else if (isValidLatLon(globalLbsLat, globalLbsLon)) {
+    lat = globalLbsLat;
+    lon = globalLbsLon;
+    globalLocationSource = "LBS_APPROXIMATE";
+    Serial.println("[ALERT] Using cached LBS for fast SMS.");
+  } else {
+    // Bounded live attempt only when nothing usable is cached.
+    getGPSLocation(lat, lon);
   }
 
   if (isValidLatLon(lat, lon)) {
@@ -3776,29 +4122,33 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
   } else {
     Serial.println("[ALERT] Coordinates: unavailable");
     Serial.println("[ALERT] Location source: none");
-    lat = 0.0;
-    lon = 0.0;
   }
 
-  // Do not queue a second "location update" SMS after this alert.
-  pendingEmergencySMSCoordinateUpdate = false;
-  pendingUpdateTriggerType = triggerSource;
-
-  // 1) SMS once per HELP/SOS trigger — never from the listening loop itself.
-  Serial.println("[ALERT] Sending emergency SMS without blocking.");
+  Serial.println("[ALERT] Sending emergency SMS (device SOS recipients only).");
+  voiceDiagT8 = millis(); // SMS transmission begins
   unsigned long t0 = millis();
   bool smsSent = sendSMSAlert(lat, lon, triggerSource);
+  voiceDiagT9 = millis(); // SMS transmission result returned
   Serial.printf("[ALERT] SMS %s in %lu ms\n", smsSent ? "OK" : "FAIL", millis() - t0);
+  if (triggerSource == "voice_help" && voiceDiagT7 > 0 && voiceDiagT9 >= voiceDiagT7) {
+    Serial.printf(
+        "[VOICE][LATENCY] T7->T8 SMS start=%lums | T8->T9 SMS done=%lums | "
+        "T1->T7 voice-to-SOS=%lums | T7->T9 SOS-to-SMS=%lums\n",
+        (voiceDiagT8 > voiceDiagT7) ? (voiceDiagT8 - voiceDiagT7) : 0UL,
+        (voiceDiagT9 > voiceDiagT8) ? (voiceDiagT9 - voiceDiagT8) : 0UL,
+        (voiceDiagT1 > 0 && voiceDiagT7 >= voiceDiagT1) ? (voiceDiagT7 - voiceDiagT1) : 0UL,
+        voiceDiagT9 - voiceDiagT7);
+  }
 
   delay(100);
   flushModemBuffer();
 
-  // 2) Cloud after SMS (does not delay guardian phones)
-  if (lat != 0.0 && lon != 0.0) {
-    syncDeviceCoordinatesToFirestore(lat, lon);
-  }
+  // Firestore alert AFTER SMS so cellular SMS is not blocked by HTTP.
   bool firebaseSent = triggerFirebaseAlert(lat, lon, triggerSource);
   Serial.println(firebaseSent ? "[ALERT] Firebase uploaded." : "[ALERT] Firebase failed.");
+  if (isValidLatLon(lat, lon)) {
+    syncDeviceCoordinatesToFirestore(lat, lon);
+  }
 
   if (triggerSource == "voice_help") {
     Serial.println("[SMS] Emergency SMS done.");
@@ -3815,6 +4165,9 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
   voiceRearmGraceUntilMs = 0;
   voiceFreshUtteranceRequired = true;
   voiceSawQuietSinceArm = false;
+  // Reset latency markers for the next HELP utterance.
+  voiceDiagT1 = voiceDiagT2 = voiceDiagT3 = voiceDiagT4 = 0;
+  voiceDiagT5 = voiceDiagT6 = voiceDiagT7 = voiceDiagT8 = voiceDiagT9 = 0;
   recoverMicrophoneListening();
   Serial.printf("[VOICE] Mic restarted. Voice SOS locked for %lu s + quiet, then fresh HELP.\n",
                 VOICE_COOLDOWN_MS / 1000UL);

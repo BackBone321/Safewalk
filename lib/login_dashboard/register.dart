@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 import '../auth/auth_service.dart';
+import '../models/guardian_contact.dart';
+import '../main.dart' show themeController;
+import '../theme/app_theme.dart';
 
 // ─────────────────────────────────────────────
 //  Colour Palette — light luxury theme
@@ -40,7 +43,8 @@ class _RegisterPageState extends State<RegisterPage>
 
   final AuthService _authService = AuthService();
 
-  String _accountType = 'Student';
+  /// Parent-only registration — student accounts are no longer offered.
+  final String _accountType = 'Parent';
   bool _obscurePass = true;
   bool _obscureConfirm = true;
   bool _isLoading = false;
@@ -109,6 +113,13 @@ class _RegisterPageState extends State<RegisterPage>
       return false;
     }
 
+    if (!_isValidPhone(phone)) {
+      _showMessage(
+        'Enter a valid phone number (e.g. 09XXXXXXXXX or +639XXXXXXXXX).',
+      );
+      return false;
+    }
+
     if (password != confirmPassword) {
       _showMessage('Passwords do not match.');
       return false;
@@ -125,6 +136,11 @@ class _RegisterPageState extends State<RegisterPage>
     }
 
     return true;
+  }
+
+  bool _isValidPhone(String raw) {
+    // Strict Philippine mobile → +639XXXXXXXXX (#8).
+    return GuardianPhone.isValid(raw);
   }
 
   Future<void> _showTermsDialog() async {
@@ -188,10 +204,20 @@ class _RegisterPageState extends State<RegisterPage>
     setState(() => _isLoading = true);
 
     try {
+      final phone = _phoneCtrl.text.trim().replaceAll(RegExp(r'[\s\-().]'), '');
+      String normalizedPhone = phone;
+      if (phone.startsWith('09') && phone.length == 11) {
+        normalizedPhone = '+63${phone.substring(1)}';
+      } else if (phone.startsWith('639') && phone.length == 12) {
+        normalizedPhone = '+$phone';
+      } else if (phone.startsWith('9') && phone.length == 10) {
+        normalizedPhone = '+63$phone';
+      }
+
       await _authService.registerWithEmailOtp(
         fullName: _fullNameCtrl.text.trim(),
         email: _emailCtrl.text.trim(),
-        phoneNumber: _phoneCtrl.text.trim(),
+        phoneNumber: normalizedPhone,
         password: _passCtrl.text.trim(),
         role: _accountType.toLowerCase(),
         otpCode: otp,
@@ -377,24 +403,22 @@ class _RegisterPageState extends State<RegisterPage>
                                           ),
                                           items: const [
                                             DropdownMenuItem(
-                                              value: 'Student',
-                                              child: Text('Student'),
-                                            ),
-                                            DropdownMenuItem(
                                               value: 'Parent',
                                               child: Text('Parent'),
                                             ),
                                           ],
-                                          onChanged: _isLoading
-                                              ? null
-                                              : (value) {
-                                                  if (value != null) {
-                                                    setState(() {
-                                                      _accountType = value;
-                                                    });
-                                                  }
-                                                },
+                                          onChanged: null,
                                         ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    const Text(
+                                      'Safewalk accounts are for parents only. '
+                                      'Children are managed through paired devices — no student login.',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: _C.textSub,
+                                        height: 1.35,
                                       ),
                                     ),
 

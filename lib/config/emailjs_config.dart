@@ -1,6 +1,8 @@
+import 'app_config.dart';
+
 class EmailJsConfig {
-  // TODO: replace the placeholder values with your actual EmailJS IDs.
-  static const String serviceId = 'service_lwz097m';
-  static const String templateId = 'template_cp368bp';
-  static const String publicKey = 'ORSGxHfkgWz4A7WVd';
+  // Override with --dart-define=EMAILJS_SERVICE_ID / TEMPLATE_ID / PUBLIC_KEY.
+  static String get serviceId => AppConfig.emailJsServiceId;
+  static String get templateId => AppConfig.emailJsTemplateId;
+  static String get publicKey => AppConfig.emailJsPublicKey;
 }

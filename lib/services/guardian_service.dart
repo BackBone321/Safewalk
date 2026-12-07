@@ -210,14 +210,42 @@ class GuardianService {
         'guardiansUpdatedAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true));
 
+      final refs = <String, DocumentReference<Map<String, dynamic>>>{};
       final deviceSnap = await _firestore
           .collection('devices')
           .where('studentUid', isEqualTo: uid)
           .get();
-      if (deviceSnap.docs.isEmpty) return;
+      for (final doc in deviceSnap.docs) {
+        refs[doc.id] = doc.reference;
+      }
+
+      // Also mirror via users.linkedDeviceId (1:1 pointer) when studentUid
+      // is missing on the device doc.
+      final userSnap = await _firestore.collection('users').doc(uid).get();
+      final linkedDeviceId =
+          (userSnap.data()?['linkedDeviceId'] ?? '').toString().trim();
+      if (linkedDeviceId.isNotEmpty) {
+        final direct = await _firestore
+            .collection('devices')
+            .doc(linkedDeviceId)
+            .get();
+        if (direct.exists) {
+          refs[direct.id] = direct.reference;
+        }
+        final byField = await _firestore
+            .collection('devices')
+            .where('deviceId', isEqualTo: linkedDeviceId)
+            .limit(5)
+            .get();
+        for (final doc in byField.docs) {
+          refs[doc.id] = doc.reference;
+        }
+      }
+
+      if (refs.isEmpty) return;
 
       final batch = _firestore.batch();
-      for (final doc in deviceSnap.docs) {
+      for (final ref in refs.values) {
         final patch = <String, dynamic>{
           'guardianPhonesCsv': audience.phonesCsv,
           'guardiansUpdatedAt': FieldValue.serverTimestamp(),
@@ -228,7 +256,7 @@ class GuardianService {
         if (audience.primaryParentPhone.isNotEmpty) {
           patch['parentPhoneNumber'] = audience.primaryParentPhone;
         }
-        batch.set(doc.reference, patch, SetOptions(merge: true));
+        batch.set(ref, patch, SetOptions(merge: true));
       }
       await batch.commit();
     } catch (_) {
@@ -236,15 +264,27 @@ class GuardianService {
     }
   }
 
+  /// Append a Google Maps deep link so emergency contacts can open the pin.
+  static String withMapsLink(String message, {double? latitude, double? longitude}) {
+    if (latitude == null || longitude == null) return message;
+    if (latitude.abs() < 0.0001 && longitude.abs() < 0.0001) return message;
+    final link =
+        'https://maps.google.com/?q=${latitude.toStringAsFixed(6)},${longitude.toStringAsFixed(6)}';
+    if (message.contains(link)) return message;
+    return '$message Live map: $link';
+  }
+
   Future<SmsBroadcastResult> notifyAudience({
     required AlertAudience audience,
     required String message,
     String triggeredBy = 'emergency_alert',
     String? alertId,
+    double? latitude,
+    double? longitude,
   }) {
     return _notifications.broadcastSms(
       phoneNumbers: audience.phones,
-      message: message,
+      message: withMapsLink(message, latitude: latitude, longitude: longitude),
       triggeredBy: triggeredBy,
       alertId: alertId,
     );
@@ -286,7 +326,7 @@ class GuardianService {
       throw StateError('Enter a guardian name (60 characters or fewer).');
     }
     if (!GuardianPhone.isValid(cleanedPhone)) {
-      throw StateError('Enter a valid phone number.');
+      throw StateError(GuardianPhone.invalidMessage);
     }
 
     final normalized = GuardianPhone.normalize(cleanedPhone);

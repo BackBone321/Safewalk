@@ -2,7 +2,6 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import '../User/parent_dashboard.dart';
-import '../User/user_dashboard.dart';
 import '../admin/admin_dashboard.dart';
 import '../login_dashboard/login_page.dart';
 
@@ -34,32 +33,42 @@ class _RoleRouter extends StatelessWidget {
 
   final User user;
 
-  Future<String> _resolveRole() async {
+  Future<({String role, bool active})> _resolveRole() async {
     try {
       final doc = await FirebaseFirestore.instance
           .collection('users')
           .doc(user.uid)
           .get();
 
-      final role = (doc.data()?['role'] ?? '').toString().trim().toLowerCase();
-      if (role.isNotEmpty) return role;
+      final data = doc.data() ?? <String, dynamic>{};
+      final role = (data['role'] ?? '').toString().trim().toLowerCase();
+      final status =
+          (data['accountStatus'] ?? 'active').toString().trim().toLowerCase();
+      final active = status != 'inactive' && status != 'disabled';
+      if (role.isNotEmpty) return (role: role, active: active);
     } catch (_) {}
 
     final email = user.email?.trim().toLowerCase() ?? '';
-    if (email == 'admin@gmail.com') return 'admin';
-    return 'user';
+    if (email == 'admin@gmail.com') return (role: 'admin', active: true);
+    return (role: 'user', active: true);
   }
 
   @override
   Widget build(BuildContext context) {
-    return FutureBuilder<String>(
+    return FutureBuilder<({String role, bool active})>(
       future: _resolveRole(),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const _AuthLoadingScreen();
         }
 
-        final role = snapshot.data ?? 'user';
+        final result = snapshot.data;
+        if (result != null && !result.active) {
+          FirebaseAuth.instance.signOut();
+          return const LoginPage();
+        }
+
+        final role = result?.role ?? 'user';
         switch (role) {
           case 'admin':
             return const AdminDashboardPage();
@@ -68,7 +77,9 @@ class _RoleRouter extends StatelessWidget {
           case 'student':
           case 'user':
           default:
-            return const UserDashboardPage();
+            // Parent-only system: unsupported roles are signed out to login.
+            FirebaseAuth.instance.signOut();
+            return const LoginPage();
         }
       },
     );

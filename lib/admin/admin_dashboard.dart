@@ -11,13 +11,23 @@ import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'add_device_page.dart';
+import 'admin_device_requests_panel.dart';
+import 'movement_history_page.dart';
 import '../auth/auth_service.dart';
 import '../login_dashboard/login_page.dart';
+import '../main.dart' show themeController;
+import '../theme/app_theme.dart';
 import '../utils/google_maps_web_guard.dart';
 import '../services/guardian_service.dart';
 import '../services/notification_service.dart';
+import '../services/parent_device_service.dart';
 import '../services/print_service.dart';
+import '../services/relationship_service.dart';
+import '../services/report_document_service.dart';
 import '../services/system_admin_service.dart';
+import '../services/system_settings_service.dart';
+import '../config/app_config.dart';
+import '../utils/manila_time.dart';
 
 class AdminDashboardPage extends StatefulWidget {
   const AdminDashboardPage({super.key});
@@ -30,6 +40,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
   final AuthService _authService = AuthService();
   final SystemAdminService _systemAdminService = SystemAdminService();
   final NotificationService _notificationService = NotificationService();
+  final RelationshipService _relationshipService = RelationshipService();
 
 
   String _selectedFilter = 'all';
@@ -60,8 +71,12 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
   final List<_AdminMenuItem> _menuItems = const [
     _AdminMenuItem('User Management', Icons.people_alt_outlined),
     _AdminMenuItem('Device Management', Icons.memory_outlined),
+    _AdminMenuItem('Parent Devices', Icons.devices_other_outlined),
     _AdminMenuItem('Emergency Alerts', Icons.warning_amber_rounded),
     _AdminMenuItem('Login Activity', Icons.login_outlined),
+    _AdminMenuItem('Reports', Icons.assessment_outlined),
+    _AdminMenuItem('Movement History Reports', Icons.timeline_outlined),
+    _AdminMenuItem('Emergency Settings', Icons.tune_outlined),
     _AdminMenuItem('Logout', Icons.logout_rounded),
   ];
 
@@ -669,6 +684,10 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
     final preferPhoneAlert = locationSource.startsWith('phone_gps') ||
         triggeredBy == 'student_dashboard';
     final preferDeviceAlert = locationSource == 'device_gps' ||
+        locationSource == 'fresh_gps' ||
+        locationSource == 'gps' ||
+        locationSource == 'lbs_approximate' ||
+        locationSource == 'device_lbs' ||
         triggeredBy == 'iot_device';
 
     // Phone SOS must keep the alert's phone GPS. Only IoT/device alerts follow
@@ -729,9 +748,9 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
     return 'Unknown sender';
   }
 
-  String _formatTimestamp(Timestamp? ts) {
-    if (ts == null) return 'Unknown time';
-    var dt = ts.toDate().toLocal();
+  String _formatTimestamp(dynamic raw) {
+    var dt = ManilaTime.tryParse(raw)?.toLocal();
+    if (dt == null) return 'Unknown time';
     if (dt.year >= 2070 || dt.year < 2024) {
       final now = DateTime.now();
       dt = DateTime(now.year, now.month, now.day, dt.hour, dt.minute);
@@ -771,11 +790,11 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           actions: [
             TextButton(
               onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancel'),
+              child: Text('Cancel'),
             ),
             TextButton(
               onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Yes'),
+              child: Text('Yes'),
             ),
           ],
         );
@@ -819,10 +838,10 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                   fontWeight: FontWeight.w300,
                 ),
               ),
-              const SizedBox(height: 6),
+              SizedBox(height: 6),
               Text(
                 userName,
-                style: const TextStyle(
+                style: TextStyle(
                   fontFamily: 'CormorantGaramond',
                   fontSize: 22,
                   fontWeight: FontWeight.w300,
@@ -831,7 +850,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
               ),
               Text(
                 email,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 12,
                   color: AppColors.textSub,
                 ),
@@ -871,7 +890,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                     ),
                   ),
                 ),
-                const SizedBox(height: 14),
+                SizedBox(height: 14),
                 TextField(
                   controller: confirmPassCtrl,
                   obscureText: obscureConfirm,
@@ -905,7 +924,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           actions: [
             TextButton(
               onPressed: isLoading ? null : () => Navigator.pop(context),
-              child: const Text(
+              child: Text(
                 'Cancel',
                 style: TextStyle(color: AppColors.textSub),
               ),
@@ -962,7 +981,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                         color: AppColors.goldLt,
                       ),
                     )
-                  : const Text('Update Password'),
+                  : Text('Update Password'),
             ),
           ],
         ),
@@ -984,7 +1003,11 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    return AnimatedBuilder(
+      animation: themeController,
+      builder: (context, _) {
+        AppColors.syncFromController(themeController);
+        return Scaffold(
       backgroundColor: AppColors.offWhite,
       body: Stack(
         children: [
@@ -1036,6 +1059,8 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           ),
         ],
       ),
+      // Parents register devices in the Parent App. Admin FAB is optional
+      // provisioning only (e.g. pre-create unused IDs) — not the primary path.
       floatingActionButton:
           _menuItems[_selectedMenuIndex].title == 'Device Management'
           ? FloatingActionButton.extended(
@@ -1049,11 +1074,13 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
               },
               icon: const Icon(Icons.add),
               label: const Text(
-                'ADD DEVICE',
+                'PROVISION ID',
                 style: TextStyle(letterSpacing: 2),
               ),
             )
           : null,
+    );
+      },
     );
   }
 
@@ -1120,6 +1147,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           ],
         ),
         const Spacer(),
+        ThemeToggleButton(controller: themeController),
       ],
     );
   }
@@ -1135,13 +1163,13 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           icon: Icons.people_outline,
           stream: FirebaseFirestore.instance.collection('users').snapshots(),
         ),
-        const SizedBox(width: 12),
+        SizedBox(width: 12),
         _LuxurySummaryCard(
           title: 'DEVICES',
           icon: Icons.memory_outlined,
           stream: FirebaseFirestore.instance.collection('devices').snapshots(),
         ),
-        const SizedBox(width: 12),
+        SizedBox(width: 12),
         _LuxurySummaryCard(
           title: 'ALERTS',
           icon: Icons.warning_amber_rounded,
@@ -1149,7 +1177,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
               .collection('emergency_alerts')
               .snapshots(),
         ),
-        const SizedBox(width: 12),
+        SizedBox(width: 12),
         _LuxurySummaryCard(
           title: 'LOGINS',
           icon: Icons.login_outlined,
@@ -1168,7 +1196,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         color: AppColors.white,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: AppColors.border),
-        boxShadow: const [
+        boxShadow: [
           BoxShadow(
             color: AppColors.shadow,
             blurRadius: 24,
@@ -1269,7 +1297,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                                 : AppColors.textSub,
                             size: 20,
                           ),
-                          const SizedBox(width: 12),
+                          SizedBox(width: 12),
                           Expanded(
                             child: Text(
                               item.title,
@@ -1315,13 +1343,35 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         return _buildUserManagement();
       case 'Device Management':
         return _buildDeviceManagement();
+      case 'Parent Devices':
+        return _LuxuryPanel(
+          title: 'PARENT DEVICE MONITOR',
+          child: const AdminDeviceRequestsPanel(),
+        );
       case 'Emergency Alerts':
         return _buildEmergencyAlerts();
       case 'Login Activity':
         return _buildLoginActivity();
+      case 'Reports':
+        return _buildReportsPanel();
+      case 'Movement History Reports':
+        return MovementHistoryReportsPage(
+          systemAdminService: _systemAdminService,
+        );
+      case 'Emergency Settings':
+        return const _EmergencySettingsPanel();
       default:
         return _buildUserManagement();
     }
+  }
+
+  Widget _buildReportsPanel() {
+    return _LuxuryPanel(
+      title: 'SYSTEM & MOVEMENT REPORTS',
+      child: _AdminReportsBody(
+        systemAdminService: _systemAdminService,
+      ),
+    );
   }
 
   Widget _buildUserManagement() {
@@ -1331,13 +1381,13 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         stream: FirebaseFirestore.instance.collection('users').snapshots(),
         builder: (context, snapshot) {
           if (!snapshot.hasData) {
-            return const Center(child: CircularProgressIndicator());
+            return Center(child: CircularProgressIndicator());
           }
 
           final docs = snapshot.data!.docs;
 
           if (docs.isEmpty) {
-            return const Center(
+            return Center(
               child: Text(
                 'No registered users found.',
                 style: TextStyle(color: AppColors.textSub),
@@ -1348,7 +1398,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           return ListView.separated(
             padding: const EdgeInsets.all(16),
             itemCount: docs.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 12),
+            separatorBuilder: (_, __) => SizedBox(height: 12),
             itemBuilder: (context, index) {
               final data = docs[index].data();
 
@@ -1367,7 +1417,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                   color: AppColors.white,
                   borderRadius: BorderRadius.circular(16),
                   border: Border.all(color: AppColors.border),
-                  boxShadow: const [
+                  boxShadow: [
                     BoxShadow(
                       color: AppColors.shadow,
                       blurRadius: 12,
@@ -1395,7 +1445,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                       child: Center(
                         child: Text(
                           initial,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontFamily: 'CormorantGaramond',
                             fontSize: 20,
                             color: AppColors.gold,
@@ -1450,10 +1500,10 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                               ),
                             ],
                           ),
-                          const SizedBox(height: 8),
+                          SizedBox(height: 8),
                           Text(
                             (data['phoneNumber'] ?? 'No phone number').toString(),
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 12,
                               color: AppColors.textSub,
                               letterSpacing: 0.3,
@@ -1462,28 +1512,70 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                         ],
                       ),
                     ),
-                    // Change Password button
-                    Tooltip(
-                      message: 'Change Password',
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: AppColors.offWhite,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: AppColors.border),
-                        ),
-                        child: IconButton(
-                          icon: const Icon(
-                            Icons.lock_reset_rounded,
-                            color: AppColors.goldDark,
-                            size: 20,
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Tooltip(
+                          message: ((data['accountStatus'] ?? 'active')
+                                          .toString()
+                                          .toLowerCase() ==
+                                      'inactive')
+                              ? 'Activate account'
+                              : 'Deactivate account',
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: AppColors.offWhite,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: AppColors.border),
+                            ),
+                            child: IconButton(
+                              icon: Icon(
+                                ((data['accountStatus'] ?? 'active')
+                                            .toString()
+                                            .toLowerCase() ==
+                                        'inactive')
+                                    ? Icons.person_add_alt_1_outlined
+                                    : Icons.person_off_outlined,
+                                color: ((data['accountStatus'] ?? 'active')
+                                            .toString()
+                                            .toLowerCase() ==
+                                        'inactive')
+                                    ? AppColors.bright
+                                    : Colors.redAccent,
+                                size: 20,
+                              ),
+                              onPressed: () => _toggleAccountStatus(
+                                docs[index].id,
+                                fullName,
+                                (data['accountStatus'] ?? 'active').toString(),
+                              ),
+                            ),
                           ),
-                          onPressed: () => _changePasswordDialog(
-                            docs[index].id,
-                            fullName,
-                            (data['email'] ?? '').toString(),
+                        ),
+                        SizedBox(width: 8),
+                        Tooltip(
+                          message: 'Change Password',
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: AppColors.offWhite,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: AppColors.border),
+                            ),
+                            child: IconButton(
+                              icon: const Icon(
+                                Icons.lock_reset_rounded,
+                                color: AppColors.goldDark,
+                                size: 20,
+                              ),
+                              onPressed: () => _changePasswordDialog(
+                                docs[index].id,
+                                fullName,
+                                (data['email'] ?? '').toString(),
+                              ),
+                            ),
                           ),
                         ),
-                      ),
+                      ],
                     ),
                   ],
                 ),
@@ -1492,203 +1584,449 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           );
         },
       ),
+    );
+  }
+
+  Future<void> _toggleAccountStatus(
+    String uid,
+    String fullName,
+    String currentStatus,
+  ) async {
+    final inactive = currentStatus.toLowerCase().trim() == 'inactive';
+    final next = inactive ? 'active' : 'inactive';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(inactive ? 'Activate account?' : 'Deactivate account?'),
+        content: Text(
+          inactive
+              ? 'Allow $fullName to sign in again?'
+              : 'Prevent $fullName from signing in? Existing sessions should sign out on next launch.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(inactive ? 'Activate' : 'Deactivate'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await FirebaseFirestore.instance.collection('users').doc(uid).set({
+      'accountStatus': next,
+      'accountStatusUpdatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+    if (!mounted) return;
+    _showMessage(
+      inactive ? '$fullName activated.' : '$fullName deactivated.',
     );
   }
 
   Widget _buildDeviceManagement() {
     return _LuxuryPanel(
       title: 'REGISTERED DEVICES',
-      child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-        stream: FirebaseFirestore.instance
-            .collection('devices')
-            .orderBy('createdAt', descending: true)
-            .snapshots(),
-        builder: (context, snapshot) {
-          if (!snapshot.hasData) {
-            return const Center(child: CircularProgressIndicator());
-          }
-
-          final docs = snapshot.data!.docs;
-
-          if (docs.isEmpty) {
-            return const Center(
-              child: Text(
-                'No devices found.',
-                style: TextStyle(color: AppColors.textSub),
-              ),
-            );
-          }
-
-          return ListView.separated(
-            padding: const EdgeInsets.all(16),
-            itemCount: docs.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 12),
-            itemBuilder: (context, index) {
-              final data = docs[index].data();
-
-              final status = (data['status'] ?? '').toString().toLowerCase();
-              final isOnline = status == 'active' || status == 'online';
-              final deviceName = (data['deviceName'] ?? 'No Name').toString();
-
-              return Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: AppColors.white,
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: AppColors.border),
-                  boxShadow: const [
-                    BoxShadow(
-                      color: AppColors.shadow,
-                      blurRadius: 12,
-                      offset: Offset(0, 5),
-                    ),
-                  ],
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Parent-registered devices appear here automatically. '
+                  'Use this view to monitor ownership, status, and alerts. '
+                  'Ordinary registration happens in the Parent App.',
+                  style: TextStyle(
+                    fontFamily: 'JosefinSans',
+                    fontSize: 12,
+                    color: AppColors.textSub,
+                    height: 1.4,
+                  ),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Container(
-                          width: 42,
-                          height: 42,
-                          decoration: BoxDecoration(
-                            color: AppColors.green,
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(
-                              color: AppColors.gold,
-                              width: 1,
-                            ),
+                const SizedBox(height: 10),
+                TextField(
+                  onChanged: (v) => setState(() => _searchText = v.trim()),
+                  decoration: InputDecoration(
+                    hintText: 'Search by Device ID, child, or parent',
+                    prefixIcon: const Icon(Icons.search),
+                    filled: true,
+                    fillColor: AppColors.white,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide(color: AppColors.border),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+              // No server orderBy(createdAt) — older docs without createdAt would vanish.
+              stream: FirebaseFirestore.instance.collection('devices').snapshots(),
+              builder: (context, snapshot) {
+                if (snapshot.hasError) {
+                  return Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text(
+                        'Devices failed to load:\n${snapshot.error}',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.red.shade700),
+                      ),
+                    ),
+                  );
+                }
+                if (!snapshot.hasData) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+
+                try {
+                final q = _searchText.toLowerCase();
+                final docs = snapshot.data!.docs.where((doc) {
+                  if (q.isEmpty) return true;
+                  final data = doc.data();
+                  final id = (data['deviceId'] ?? doc.id).toString().toLowerCase();
+                  final name = (data['deviceName'] ?? '').toString().toLowerCase();
+                  final student =
+                      (data['studentName'] ?? data['childName'] ?? '')
+                          .toString()
+                          .toLowerCase();
+                  final parent =
+                      (data['parentUid'] ?? '').toString().toLowerCase();
+                  final parentName =
+                      (data['parentName'] ?? '').toString().toLowerCase();
+                  return id.contains(q) ||
+                      name.contains(q) ||
+                      student.contains(q) ||
+                      parent.contains(q) ||
+                      parentName.contains(q);
+                }).toList();
+                // createdAt/lastSeen may be Timestamp OR ISO strings (ESP32 REST).
+                docs.sort((a, b) {
+                  try {
+                    final bMs = ManilaTime.millisOf(
+                      b.data()['createdAt'] ?? b.data()['updatedAt'],
+                    );
+                    final aMs = ManilaTime.millisOf(
+                      a.data()['createdAt'] ?? a.data()['updatedAt'],
+                    );
+                    return bMs.compareTo(aMs);
+                  } catch (_) {
+                    return 0;
+                  }
+                });
+
+                if (docs.isEmpty) {
+                  return Center(
+                    child: Text(
+                      'No devices found.',
+                      style: TextStyle(color: AppColors.textSub),
+                    ),
+                  );
+                }
+
+                return ListView.separated(
+                  padding: const EdgeInsets.all(16),
+                  itemCount: docs.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 12),
+                  itemBuilder: (context, index) {
+                    final data = docs[index].data();
+                    final status =
+                        (data['status'] ?? '').toString().toLowerCase();
+                    final inactive = status == 'inactive' ||
+                        status == 'deleted' ||
+                        data['isActive'] == false;
+                    final isOnline = !inactive && _deviceIsOnline(data);
+                    final deviceName =
+                        (data['deviceName'] ?? 'No Name').toString();
+                    final lastSeenLabel = ManilaTime.formatAny(
+                      data['lastSeen'] ?? data['updatedAt'],
+                      fallback: 'Never',
+                    );
+
+                    return Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: AppColors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: AppColors.border),
+                        boxShadow: [
+                          BoxShadow(
+                            color: AppColors.shadow,
+                            blurRadius: 12,
+                            offset: const Offset(0, 5),
                           ),
-                          child: const Icon(
-                            Icons.memory_rounded,
-                            color: AppColors.gold,
-                            size: 20,
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            deviceName,
-                            style: const TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                              color: AppColors.green,
-                            ),
-                          ),
-                        ),
-                        // Status pill
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: isOnline
-                                ? const Color(0xFFEAF7F0)
-                                : AppColors.cream,
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(
-                              color: isOnline
-                                  ? const Color(0xFF60CC8A)
-                                  : AppColors.border,
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
+                        ],
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
                             children: [
-                              Icon(
-                                Icons.circle,
-                                size: 6,
-                                color: isOnline
-                                    ? const Color(0xFF2CA86E)
-                                    : AppColors.textSub,
+                              Container(
+                                width: 42,
+                                height: 42,
+                                decoration: BoxDecoration(
+                                  color: AppColors.green,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: AppColors.gold,
+                                    width: 1,
+                                  ),
+                                ),
+                                child: const Icon(
+                                  Icons.memory_rounded,
+                                  color: AppColors.gold,
+                                  size: 20,
+                                ),
                               ),
-                              const SizedBox(width: 5),
-                              Text(
-                                isOnline ? 'Online' : 'Offline',
-                                style: TextStyle(
-                                  fontSize: 10,
-                                  letterSpacing: 0.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: isOnline
-                                      ? const Color(0xFF0E5B3C)
-                                      : AppColors.textSub,
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  deviceName,
+                                  style: const TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppColors.green,
+                                  ),
+                                ),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: inactive
+                                      ? AppColors.cream
+                                      : isOnline
+                                          ? const Color(0xFFEAF7F0)
+                                          : AppColors.cream,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  inactive
+                                      ? 'Inactive'
+                                      : (isOnline ? 'Online' : 'Offline'),
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    letterSpacing: 0.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: inactive
+                                        ? Colors.red.shade700
+                                        : isOnline
+                                            ? const Color(0xFF0E5B3C)
+                                            : AppColors.textSub,
+                                  ),
                                 ),
                               ),
                             ],
                           ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    Container(
-                      height: 1,
-                      decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [AppColors.border, Colors.transparent],
-                        ),
+                          const SizedBox(height: 12),
+                          _AdminInfoRow(
+                            'Device ID',
+                            (data['deviceId'] ?? '-').toString(),
+                          ),
+                          const SizedBox(height: 6),
+                          _AdminInfoRow(
+                            'Phone',
+                            (data['phoneNumber'] ?? '-').toString(),
+                          ),
+                          const SizedBox(height: 6),
+                          _AdminInfoRow('Last communication', lastSeenLabel),
+                          const SizedBox(height: 6),
+                          _AdminInfoRow(
+                            'Location',
+                            _formatLocationField(
+                              data['location'] ?? data['coordinates'],
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          _AdminInfoRow(
+                            'Assigned child',
+                            () {
+                              final parentUid =
+                                  (data['parentUid'] ?? '').toString().trim();
+                              // Unpaired / no parent → do not show stale student names
+                              // (e.g. removed "john" account leftovers).
+                              if (parentUid.isEmpty) return 'Not assigned';
+                              final child = (data['childName'] ??
+                                      data['studentName'] ??
+                                      '')
+                                  .toString()
+                                  .trim();
+                              return child.isEmpty ? 'Not assigned' : child;
+                            }(),
+                          ),
+                          const SizedBox(height: 6),
+                          _AdminInfoRow(
+                            'Parent name',
+                            () {
+                              final n = (data['parentName'] ?? '')
+                                  .toString()
+                                  .trim();
+                              return n.isEmpty ? '—' : n;
+                            }(),
+                          ),
+                          const SizedBox(height: 6),
+                          _AdminInfoRow(
+                            'Parent owner',
+                            (data['parentUid'] ?? '').toString().trim().isEmpty
+                                ? 'Unpaired / available'
+                                : (data['parentUid']).toString(),
+                          ),
+                          const SizedBox(height: 6),
+                          _AdminInfoRow(
+                            'Registered by',
+                            (data['registrationSource'] ??
+                                    data['registeredByParentUid'] ??
+                                    '—')
+                                .toString(),
+                          ),
+                          const SizedBox(height: 12),
+                          Wrap(
+                            alignment: WrapAlignment.end,
+                            spacing: 0,
+                            runSpacing: 0,
+                            children: [
+                              TextButton.icon(
+                                onPressed: () => _showDeviceDetailsSheet(
+                                  context,
+                                  docs[index].id,
+                                  data,
+                                ),
+                                icon: const Icon(
+                                  Icons.info_outline,
+                                  size: 16,
+                                  color: AppColors.green,
+                                ),
+                                label: const Text(
+                                  'Details',
+                                  style: TextStyle(
+                                    color: AppColors.green,
+                                    fontSize: 13,
+                                    fontFamily: 'JosefinSans',
+                                  ),
+                                ),
+                              ),
+                              TextButton.icon(
+                                onPressed: () => _assignParentDialog(
+                                  context,
+                                  docs[index].id,
+                                  data,
+                                ),
+                                icon: const Icon(
+                                  Icons.person_add_alt_1_outlined,
+                                  size: 16,
+                                  color: AppColors.green,
+                                ),
+                                label: const Text(
+                                  'Assign Parent',
+                                  style: TextStyle(
+                                    color: AppColors.green,
+                                    fontSize: 13,
+                                    fontFamily: 'JosefinSans',
+                                  ),
+                                ),
+                              ),
+                              TextButton.icon(
+                                onPressed: () => _editDeviceDialog(
+                                  context,
+                                  docs[index].id,
+                                  data,
+                                ),
+                                icon: const Icon(
+                                  Icons.edit,
+                                  size: 16,
+                                  color: AppColors.green,
+                                ),
+                                label: const Text(
+                                  'Edit',
+                                  style: TextStyle(
+                                    color: AppColors.green,
+                                    fontSize: 13,
+                                    fontFamily: 'JosefinSans',
+                                  ),
+                                ),
+                              ),
+                              if (inactive)
+                                TextButton.icon(
+                                  onPressed: () => _activateDevice(
+                                    docs[index].id,
+                                    deviceName,
+                                  ),
+                                  icon: const Icon(
+                                    Icons.power_settings_new,
+                                    size: 16,
+                                    color: AppColors.green,
+                                  ),
+                                  label: const Text(
+                                    'Activate',
+                                    style: TextStyle(
+                                      color: AppColors.green,
+                                      fontSize: 13,
+                                      fontFamily: 'JosefinSans',
+                                    ),
+                                  ),
+                                )
+                              else
+                                TextButton.icon(
+                                  onPressed: () => _deleteDeviceConfirm(
+                                    context,
+                                    docs[index].id,
+                                    deviceName,
+                                  ),
+                                  icon: const Icon(
+                                    Icons.power_off_outlined,
+                                    size: 16,
+                                    color: Colors.red,
+                                  ),
+                                  label: const Text(
+                                    'Deactivate',
+                                    style: TextStyle(
+                                      color: Colors.red,
+                                      fontSize: 13,
+                                      fontFamily: 'JosefinSans',
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                );
+                } catch (e, st) {
+                  debugPrint('Device list build failed: $e\n$st');
+                  return Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text(
+                        'Device list error:\n$e',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.red.shade700),
                       ),
                     ),
-                    const SizedBox(height: 12),
-                    _AdminInfoRow('Device ID', (data['deviceId'] ?? '-').toString()),
-                    const SizedBox(height: 6),
-                    _AdminInfoRow('Phone', (data['phoneNumber'] ?? '-').toString()),
-                    const SizedBox(height: 6),
-                    _AdminInfoRow(
-                      'Location',
-                      _formatLocationField(data['location'] ?? data['coordinates']),
-                    ),
-                    const SizedBox(height: 6),
-                    _AdminInfoRow(
-                      'Assigned Student',
-                      data['studentName'] != null
-                          ? '${data['studentName']} (${data['studentUid']})'
-                          : 'Not assigned',
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        TextButton.icon(
-                          onPressed: () => _editDeviceDialog(context, docs[index].id, data),
-                          icon: const Icon(Icons.edit, size: 16, color: AppColors.green),
-                          label: const Text(
-                            'Edit',
-                            style: TextStyle(
-                              color: AppColors.green,
-                              fontSize: 13,
-                              fontFamily: 'JosefinSans',
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        TextButton.icon(
-                          onPressed: () => _deleteDeviceConfirm(context, docs[index].id, deviceName),
-                          icon: const Icon(Icons.delete_outline, size: 16, color: Colors.red),
-                          label: const Text(
-                            'Delete',
-                            style: TextStyle(
-                              color: Colors.red,
-                              fontSize: 13,
-                              fontFamily: 'JosefinSans',
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              );
-            },
-          );
-        },
+                  );
+                }
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
 
   void _editDeviceDialog(BuildContext context, String docId, Map<String, dynamic> data) {
-    final deviceIdCtrl = TextEditingController(text: (data['deviceId'] ?? '').toString());
+    // Device ID is locked to the Firestore document id to prevent doc/field drift.
+    final lockedDeviceId = docId.trim();
+    final deviceIdCtrl = TextEditingController(text: lockedDeviceId);
     final deviceNameCtrl = TextEditingController(text: (data['deviceName'] ?? '').toString());
     final phoneCtrl = TextEditingController(text: (data['phoneNumber'] ?? '').toString());
     final initialLoc = _formatLocationField(data['location'] ?? data['coordinates']);
@@ -1719,10 +2057,13 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                   children: [
                     TextField(
                       controller: deviceIdCtrl,
+                      readOnly: true,
+                      enabled: false,
                       decoration: const InputDecoration(
-                        labelText: 'Device ID',
+                        labelText: 'Device ID (locked — matches registry document)',
                         labelStyle: TextStyle(color: AppColors.green, fontFamily: 'JosefinSans'),
                         focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: AppColors.gold)),
+                        helperText: 'To use a new ID, register a new device instead.',
                       ),
                       style: const TextStyle(fontFamily: 'JosefinSans'),
                     ),
@@ -1788,7 +2129,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                                 },
                         ),
                       ),
-                      style: const TextStyle(fontFamily: 'JosefinSans'),
+                      style: TextStyle(fontFamily: 'JosefinSans'),
                     ),
                     const SizedBox(height: 12),
                     TextField(
@@ -1798,7 +2139,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                         labelStyle: TextStyle(color: AppColors.green, fontFamily: 'JosefinSans'),
                         focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: AppColors.gold)),
                       ),
-                      style: const TextStyle(fontFamily: 'JosefinSans'),
+                      style: TextStyle(fontFamily: 'JosefinSans'),
                     ),
                   ],
                 ),
@@ -1806,7 +2147,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
               actions: [
                 TextButton(
                   onPressed: saving ? null : () => Navigator.pop(ctx),
-                  child: const Text(
+                  child: Text(
                     'CANCEL',
                     style: TextStyle(color: AppColors.textSub, fontFamily: 'JosefinSans'),
                   ),
@@ -1820,15 +2161,15 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                   onPressed: saving
                       ? null
                       : () async {
-                          final newId = deviceIdCtrl.text.trim();
+                          final newId = lockedDeviceId;
                           final newName = deviceNameCtrl.text.trim();
                           final newPhone = phoneCtrl.text.trim();
                           final newLoc = locationCtrl.text.trim();
                           final newStudentUid = studentUidCtrl.text.trim();
 
-                          if (newId.isEmpty || newName.isEmpty) {
+                          if (newName.isEmpty) {
                             ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('Device ID and Name cannot be empty.')),
+                              const SnackBar(content: Text('Device Name cannot be empty.')),
                             );
                             return;
                           }
@@ -1852,17 +2193,13 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                               }
                               final sData = studentDoc.data();
                               resolvedStudentName = (sData?['fullName'] ?? 'Student').toString();
-                              
-                              final pQuery = await FirebaseFirestore.instance
-                                  .collection('parent_student_links')
-                                  .where('studentUid', isEqualTo: newStudentUid)
-                                  .where('status', isEqualTo: 'accepted')
-                                  .limit(1)
-                                  .get();
-                              if (pQuery.docs.isNotEmpty) {
-                                final pData = pQuery.docs.first.data();
-                                resolvedParentPhone = (pData['parentPhone'] ?? '').toString();
-                                resolvedParentUid = (pData['parentUid'] ?? '').toString();
+
+                              // Newest accepted link = primary parent (same rule as student UI).
+                              final primary = await _relationshipService
+                                  .resolvePrimaryParent(newStudentUid);
+                              if (primary != null) {
+                                resolvedParentPhone = primary.parentPhone;
+                                resolvedParentUid = primary.parentUid;
                               }
                             }
 
@@ -1876,25 +2213,56 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
 
                             final oldStudentUid = (data['studentUid'] ?? '').toString().trim();
                             final updateData = <String, dynamic>{
-                              'deviceId': newId,
+                              // Always keep field deviceId == Firestore doc id.
+                              'deviceId': lockedDeviceId,
                               'deviceName': newName,
                               'phoneNumber': newPhone,
                               'location': newLoc,
+                              'pairingQrPayload':
+                                  'SAFEWALK:DEVICE:$lockedDeviceId',
+                              'updatedAt': FieldValue.serverTimestamp(),
                             };
-                            if (lat != null && lng != null) {
+                            if (lat != null &&
+                                lng != null &&
+                                _isValidLatLng(lat, lng)) {
                               updateData['latitude'] = lat;
                               updateData['longitude'] = lng;
                               updateData['coordinates'] = GeoPoint(lat, lng);
                               updateData['locationText'] = newLoc;
-                              updateData['updatedAt'] = FieldValue.serverTimestamp();
                             }
 
                             if (newStudentUid.isNotEmpty) {
-                              updateData['studentUid'] = newStudentUid;
-                              updateData['studentName'] = resolvedStudentName;
-                              if (resolvedParentPhone != null && resolvedParentPhone.isNotEmpty) {
-                                updateData['parentPhoneNumber'] = resolvedParentPhone;
-                                updateData['parentUid'] = resolvedParentUid;
+                              // Exclusive 1:1 Student↔Device assignment.
+                              await _relationshipService.assignDeviceToStudent(
+                                deviceDocId: docId,
+                                deviceId: newId,
+                                studentUid: newStudentUid,
+                                studentName: resolvedStudentName ?? '',
+                                parentUid: resolvedParentUid ?? '',
+                                parentPhone: resolvedParentPhone ?? '',
+                                deviceName: newName,
+                                phoneNumber: newPhone,
+                                extraDeviceFields: updateData,
+                              );
+                              await GuardianService().syncRecipients(newStudentUid);
+                              if (oldStudentUid.isNotEmpty &&
+                                  oldStudentUid != newStudentUid) {
+                                // Old student may still point at a different id; clear leftovers.
+                                final oldUser = await FirebaseFirestore.instance
+                                    .collection('users')
+                                    .doc(oldStudentUid)
+                                    .get();
+                                final oldLinked = (oldUser.data()?['linkedDeviceId'] ?? '')
+                                    .toString()
+                                    .trim();
+                                if (oldLinked == newId || oldLinked.isEmpty) {
+                                  await FirebaseFirestore.instance
+                                      .collection('users')
+                                      .doc(oldStudentUid)
+                                      .set({
+                                        'linkedDeviceId': FieldValue.delete(),
+                                      }, SetOptions(merge: true));
+                                }
                               }
                             } else {
                               updateData['studentUid'] = FieldValue.delete();
@@ -1902,36 +2270,15 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                               updateData['parentPhoneNumber'] = FieldValue.delete();
                               updateData['parentUid'] = FieldValue.delete();
                               updateData['guardianPhonesCsv'] = '';
-                            }
 
-                            // 1. Update the device doc
-                            await FirebaseFirestore.instance
-                                .collection('devices')
-                                .doc(docId)
-                                .update(updateData);
-                            if (newStudentUid.isNotEmpty) {
-                              await GuardianService().syncRecipients(newStudentUid);
-                            }
-
-                            // 2. Synchronize the student's linkedDeviceId
-                            if (oldStudentUid != newStudentUid) {
-                              if (oldStudentUid.isNotEmpty) {
-                                await FirebaseFirestore.instance
-                                    .collection('users')
-                                    .doc(oldStudentUid)
-                                    .update({'linkedDeviceId': FieldValue.delete()});
-                              }
-                              if (newStudentUid.isNotEmpty) {
-                                await FirebaseFirestore.instance
-                                    .collection('users')
-                                    .doc(newStudentUid)
-                                    .update({'linkedDeviceId': newId});
-                              }
-                            } else if (newStudentUid.isNotEmpty) {
                               await FirebaseFirestore.instance
-                                  .collection('users')
-                                  .doc(newStudentUid)
-                                  .update({'linkedDeviceId': newId});
+                                  .collection('devices')
+                                  .doc(docId)
+                                  .update(updateData);
+                              if (oldStudentUid.isNotEmpty) {
+                                await _relationshipService
+                                    .unassignStudentDevice(oldStudentUid);
+                              }
                             }
 
                             if (lat != null &&
@@ -1995,7 +2342,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                           }
                         },
                   child: saving
-                      ? const SizedBox(
+                      ? SizedBox(
                           height: 16,
                           width: 16,
                           child: CircularProgressIndicator(
@@ -2003,7 +2350,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                             color: AppColors.white,
                           ),
                         )
-                      : const Text(
+                      : Text(
                           'SAVE',
                           style: TextStyle(
                             fontFamily: 'JosefinSans',
@@ -2019,6 +2366,33 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
     );
   }
 
+  Future<void> _writeDeviceAudit({
+    required String action,
+    required String deviceDocId,
+    required String deviceId,
+    required String details,
+  }) async {
+    final actor = FirebaseAuth.instance.currentUser?.uid ?? '';
+    await FirebaseFirestore.instance.collection('device_assignment_audit').add({
+      'action': action,
+      'deviceDocId': deviceDocId,
+      'deviceId': deviceId,
+      'details': details,
+      'actorUid': actor,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  bool _deviceIsOnline(Map<String, dynamic> data) {
+    final beat = ManilaTime.tryParse(data['lastSeen'] ?? data['updatedAt']);
+    if (beat == null) return false;
+    // Bad modem years (2024/2025) look ancient — treat as offline until repaired.
+    if (beat.toUtc().isBefore(DateTime.utc(2026, 1, 1))) return false;
+    final age = DateTime.now().difference(beat);
+    if (age.isNegative) return true;
+    return age.inSeconds <= AppConfig.deviceOnlineTimeoutSeconds;
+  }
+
   void _deleteDeviceConfirm(BuildContext context, String docId, String deviceName) {
     showDialog<void>(
       context: context,
@@ -2027,7 +2401,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           backgroundColor: AppColors.offWhite,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
           title: const Text(
-            'Delete Device?',
+            'Deactivate Device?',
             style: TextStyle(
               fontFamily: 'CormorantGaramond',
               color: Colors.red,
@@ -2035,13 +2409,14 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
             ),
           ),
           content: Text(
-            'Are you sure you want to delete "$deviceName"? This cannot be undone.',
+            'Deactivate "$deviceName"? The device identity and historical '
+            'emergency/GPS records are preserved. Parents cannot pair it while inactive.',
             style: const TextStyle(fontFamily: 'JosefinSans', color: AppColors.green),
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text(
+              child: Text(
                 'CANCEL',
                 style: TextStyle(color: AppColors.textSub, fontFamily: 'JosefinSans'),
               ),
@@ -2054,24 +2429,28 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
               ),
               onPressed: () async {
                 try {
-                  await FirebaseFirestore.instance
-                      .collection('devices')
-                      .doc(docId)
-                      .delete();
+                  await _deactivateDeviceCascade(
+                    docId: docId,
+                    deviceName: deviceName,
+                  );
                   if (ctx.mounted) {
                     Navigator.pop(ctx);
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Device deleted successfully.')),
+                      const SnackBar(
+                        content: Text(
+                          'Device deactivated; parent assignments cleared.',
+                        ),
+                      ),
                     );
                   }
                 } catch (e) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('Failed to delete: $e')),
+                    SnackBar(content: Text('Failed to deactivate: $e')),
                   );
                 }
               },
               child: const Text(
-                'DELETE',
+                'DEACTIVATE',
                 style: TextStyle(
                   fontFamily: 'JosefinSans',
                   fontWeight: FontWeight.bold,
@@ -2079,6 +2458,550 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
               ),
             ),
           ],
+        );
+      },
+    );
+  }
+
+  Future<void> _activateDevice(String docId, String deviceName) async {
+    final ref = FirebaseFirestore.instance.collection('devices').doc(docId);
+    final snap = await ref.get();
+    final deviceId = (snap.data()?['deviceId'] ?? docId).toString();
+    await ref.set({
+      'status': 'active',
+      'isActive': true,
+      'deviceId': deviceId,
+      'reactivatedAt': FieldValue.serverTimestamp(),
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+    await _writeDeviceAudit(
+      action: 'admin_activate',
+      deviceDocId: docId,
+      deviceId: deviceId,
+      details: 'Admin reactivated device "$deviceName"',
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('"$deviceName" activated.')),
+    );
+  }
+
+  /// Soft-deactivate device and cascade: clear parent assignments + student link.
+  Future<void> _deactivateDeviceCascade({
+    required String docId,
+    required String deviceName,
+  }) async {
+    final ref = FirebaseFirestore.instance.collection('devices').doc(docId);
+    final snap = await ref.get();
+    final data = snap.data() ?? <String, dynamic>{};
+    final deviceId = (data['deviceId'] ?? docId).toString().trim();
+    final studentUid = (data['studentUid'] ?? '').toString().trim();
+    final parentUid = (data['parentUid'] ?? '').toString().trim();
+
+    await ref.set({
+      'status': 'inactive',
+      'isActive': false,
+      'deviceId': deviceId,
+      'parentUid': FieldValue.delete(),
+      'parentPhoneNumber': FieldValue.delete(),
+      'studentUid': FieldValue.delete(),
+      'studentName': FieldValue.delete(),
+      'childName': FieldValue.delete(),
+      'guardianPhonesCsv': '',
+      'deactivatedAt': FieldValue.serverTimestamp(),
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+
+    // Cascade parent_device_assignments for this deviceId.
+    final assignments = await FirebaseFirestore.instance
+        .collection('parent_device_assignments')
+        .where('deviceId', isEqualTo: deviceId)
+        .limit(50)
+        .get();
+    for (final doc in assignments.docs) {
+      await doc.reference.set({
+        'isActive': false,
+        'registrationStatus': 'deactivated',
+        'deactivatedAt': FieldValue.serverTimestamp(),
+        'updatedAt': FieldValue.serverTimestamp(),
+        'deactivatedBy': 'admin',
+      }, SetOptions(merge: true));
+    }
+
+    if (studentUid.isNotEmpty) {
+      final userSnap = await FirebaseFirestore.instance
+          .collection('users')
+          .doc(studentUid)
+          .get();
+      final linked =
+          (userSnap.data()?['linkedDeviceId'] ?? '').toString().trim();
+      if (linked == deviceId || linked == docId) {
+        await FirebaseFirestore.instance.collection('users').doc(studentUid).set({
+          'linkedDeviceId': FieldValue.delete(),
+        }, SetOptions(merge: true));
+      }
+    }
+
+    await _writeDeviceAudit(
+      action: 'admin_deactivate',
+      deviceDocId: docId,
+      deviceId: deviceId,
+      details:
+          'Admin soft-deactivated "$deviceName"; cleared parent=$parentUid student=$studentUid assignments=${assignments.docs.length}',
+    );
+  }
+
+  void _assignParentDialog(
+    BuildContext context,
+    String docId,
+    Map<String, dynamic> data,
+  ) {
+    final deviceId = (data['deviceId'] ?? docId).toString().trim();
+    final parentUidCtrl = TextEditingController(
+      text: (data['parentUid'] ?? '').toString(),
+    );
+    final parentPhoneCtrl = TextEditingController(
+      text: (data['parentPhoneNumber'] ?? '').toString(),
+    );
+    final childNameCtrl = TextEditingController(
+      text: (data['childName'] ?? data['studentName'] ?? '').toString(),
+    );
+    bool saving = false;
+
+    showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              backgroundColor: AppColors.offWhite,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(22),
+              ),
+              title: const Text(
+                'Assign Parent',
+                style: TextStyle(
+                  fontFamily: 'CormorantGaramond',
+                  color: AppColors.green,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'Device: $deviceId',
+                      style: TextStyle(
+                        fontFamily: 'JosefinSans',
+                        color: AppColors.textSub,
+                        fontSize: 13,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: parentUidCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Parent UID (Firebase Auth uid)',
+                        labelStyle: TextStyle(
+                          color: AppColors.green,
+                          fontFamily: 'JosefinSans',
+                        ),
+                        focusedBorder: UnderlineInputBorder(
+                          borderSide: BorderSide(color: AppColors.gold),
+                        ),
+                      ),
+                      style: const TextStyle(fontFamily: 'JosefinSans'),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: parentPhoneCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Parent phone (SMS recipient)',
+                        labelStyle: TextStyle(
+                          color: AppColors.green,
+                          fontFamily: 'JosefinSans',
+                        ),
+                        focusedBorder: UnderlineInputBorder(
+                          borderSide: BorderSide(color: AppColors.gold),
+                        ),
+                      ),
+                      style: const TextStyle(fontFamily: 'JosefinSans'),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: childNameCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Child display name',
+                        labelStyle: TextStyle(
+                          color: AppColors.green,
+                          fontFamily: 'JosefinSans',
+                        ),
+                        focusedBorder: UnderlineInputBorder(
+                          borderSide: BorderSide(color: AppColors.gold),
+                        ),
+                      ),
+                      style: const TextStyle(fontFamily: 'JosefinSans'),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: saving ? null : () => Navigator.pop(ctx),
+                  child: Text(
+                    'CANCEL',
+                    style: TextStyle(
+                      color: AppColors.textSub,
+                      fontFamily: 'JosefinSans',
+                    ),
+                  ),
+                ),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.green,
+                    foregroundColor: AppColors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  onPressed: saving
+                      ? null
+                      : () async {
+                          final parentUid = parentUidCtrl.text.trim();
+                          final parentPhone = parentPhoneCtrl.text.trim();
+                          final childName = childNameCtrl.text.trim();
+                          if (parentUid.isEmpty) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('Parent UID is required.'),
+                              ),
+                            );
+                            return;
+                          }
+                          setDialogState(() => saving = true);
+                          try {
+                            final parentDoc = await FirebaseFirestore.instance
+                                .collection('users')
+                                .doc(parentUid)
+                                .get();
+                            if (!parentDoc.exists) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Parent UID not found in users.'),
+                                ),
+                              );
+                              setDialogState(() => saving = false);
+                              return;
+                            }
+                            final pData = parentDoc.data() ?? {};
+                            final role =
+                                (pData['role'] ?? '').toString().toLowerCase();
+                            if (role.isNotEmpty &&
+                                role != 'parent' &&
+                                role != 'admin') {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    'User role is "$role", expected parent.',
+                                  ),
+                                ),
+                              );
+                              setDialogState(() => saving = false);
+                              return;
+                            }
+                            final resolvedPhone = parentPhone.isNotEmpty
+                                ? parentPhone
+                                : (pData['phoneNumber'] ??
+                                        pData['phone'] ??
+                                        '')
+                                    .toString()
+                                    .trim();
+                            final resolvedName = childName.isNotEmpty
+                                ? childName
+                                : 'Child';
+
+                            await FirebaseFirestore.instance
+                                .collection('devices')
+                                .doc(docId)
+                                .set({
+                              'deviceId': deviceId,
+                              'parentUid': parentUid,
+                              'parentPhoneNumber': resolvedPhone,
+                              'childName': resolvedName,
+                              'studentName': resolvedName,
+                              'status': 'active',
+                              'isActive': true,
+                              'updatedAt': FieldValue.serverTimestamp(),
+                            }, SetOptions(merge: true));
+
+                            final assignmentId =
+                                ParentDeviceService.assignmentDocId(
+                              parentUid,
+                              deviceId,
+                            );
+                            await FirebaseFirestore.instance
+                                .collection('parent_device_assignments')
+                                .doc(assignmentId)
+                                .set({
+                              'parentUid': parentUid,
+                              'deviceId': deviceId,
+                              'deviceDocId': docId,
+                              'childName': resolvedName,
+                              'studentName': resolvedName,
+                              'parentPhoneNumber': resolvedPhone,
+                              'registrationStatus': 'active',
+                              'isActive': true,
+                              'assignedBy': 'admin',
+                              'updatedAt': FieldValue.serverTimestamp(),
+                              'createdAt': FieldValue.serverTimestamp(),
+                            }, SetOptions(merge: true));
+
+                            await _writeDeviceAudit(
+                              action: 'admin_assign_parent',
+                              deviceDocId: docId,
+                              deviceId: deviceId,
+                              details:
+                                  'Assigned parent $parentUid to device $deviceId',
+                            );
+
+                            if (ctx.mounted) {
+                              Navigator.pop(ctx);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Parent assigned to device.'),
+                                ),
+                              );
+                            }
+                          } catch (e) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('Assign failed: $e')),
+                            );
+                          } finally {
+                            setDialogState(() => saving = false);
+                          }
+                        },
+                  child: saving
+                      ? SizedBox(
+                          height: 16,
+                          width: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: AppColors.white,
+                          ),
+                        )
+                      : const Text(
+                          'ASSIGN',
+                          style: TextStyle(
+                            fontFamily: 'JosefinSans',
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showDeviceDetailsSheet(
+    BuildContext context,
+    String docId,
+    Map<String, dynamic> data,
+  ) {
+    final deviceId = (data['deviceId'] ?? docId).toString().trim();
+    final deviceName = (data['deviceName'] ?? 'Device').toString();
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppColors.offWhite,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) {
+        return DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.72,
+          minChildSize: 0.4,
+          maxChildSize: 0.95,
+          builder: (context, scrollController) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+              child: ListView(
+                controller: scrollController,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: AppColors.cream,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    deviceName,
+                    style: const TextStyle(
+                      fontFamily: 'CormorantGaramond',
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                      color: AppColors.green,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  _AdminInfoRow('Device ID', deviceId),
+                  const SizedBox(height: 6),
+                  _AdminInfoRow('Doc ID', docId),
+                  const SizedBox(height: 6),
+                  _AdminInfoRow(
+                    'Status',
+                    (data['status'] ?? 'active').toString(),
+                  ),
+                  const SizedBox(height: 6),
+                  _AdminInfoRow(
+                    'Phone',
+                    (data['phoneNumber'] ?? '-').toString(),
+                  ),
+                  const SizedBox(height: 6),
+                  _AdminInfoRow(
+                    'Parent UID',
+                    (data['parentUid'] ?? 'Unpaired').toString(),
+                  ),
+                  const SizedBox(height: 6),
+                  _AdminInfoRow(
+                    'Parent phone',
+                    (data['parentPhoneNumber'] ?? '-').toString(),
+                  ),
+                  const SizedBox(height: 6),
+                  _AdminInfoRow(
+                    'Child',
+                    (data['childName'] ?? data['studentName'] ?? 'Not assigned')
+                        .toString(),
+                  ),
+                  const SizedBox(height: 6),
+                  _AdminInfoRow(
+                    'Location',
+                    _formatLocationField(
+                      data['location'] ?? data['coordinates'],
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  const Text(
+                    'Alert History',
+                    style: TextStyle(
+                      fontFamily: 'JosefinSans',
+                      fontWeight: FontWeight.w700,
+                      fontSize: 16,
+                      color: AppColors.green,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+                    stream: FirebaseFirestore.instance
+                        .collection('emergency_alerts')
+                        .where('deviceId', isEqualTo: deviceId)
+                        .limit(40)
+                        .snapshots(),
+                    builder: (context, snap) {
+                      if (snap.hasError) {
+                        return Text(
+                          'Could not load alerts: ${snap.error}',
+                          style: const TextStyle(
+                            fontFamily: 'JosefinSans',
+                            color: Colors.red,
+                          ),
+                        );
+                      }
+                      if (!snap.hasData) {
+                        return const Padding(
+                          padding: EdgeInsets.all(16),
+                          child: Center(child: CircularProgressIndicator()),
+                        );
+                      }
+                      final docs = snap.data!.docs.toList()
+                        ..sort((a, b) {
+                          return ManilaTime.millisOf(b.data()['timestamp'])
+                              .compareTo(
+                            ManilaTime.millisOf(a.data()['timestamp']),
+                          );
+                        });
+                      if (docs.isEmpty) {
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          child: Text(
+                            'No alerts linked to this device yet.',
+                            style: TextStyle(
+                              fontFamily: 'JosefinSans',
+                              color: AppColors.textSub,
+                            ),
+                          ),
+                        );
+                      }
+                      return Column(
+                        children: docs.take(25).map((doc) {
+                          final a = doc.data();
+                          final type = (a['type'] ?? 'alert').toString();
+                          final status = (a['status'] ?? '-').toString();
+                          final when = ManilaTime.formatAny(
+                            a['timestamp'],
+                            fallback: '-',
+                          );
+                          final loc = (a['location'] ?? '').toString();
+                          return Container(
+                            width: double.infinity,
+                            margin: const EdgeInsets.only(bottom: 8),
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: AppColors.white,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: AppColors.cream),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '$type · $status',
+                                  style: TextStyle(
+                                    fontFamily: 'JosefinSans',
+                                    fontWeight: FontWeight.w600,
+                                    color: AppColors.green,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  when,
+                                  style: TextStyle(
+                                    fontFamily: 'JosefinSans',
+                                    fontSize: 12,
+                                    color: AppColors.textSub,
+                                  ),
+                                ),
+                                if (loc.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    loc,
+                                    style: const TextStyle(
+                                      fontFamily: 'JosefinSans',
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          );
+                        }).toList(),
+                      );
+                    },
+                  ),
+                ],
+              ),
+            );
+          },
         );
       },
     );
@@ -2113,10 +3036,8 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
           if (aIsActive != bIsActive) {
             return aIsActive ? -1 : 1;
           }
-          final aTs = aData['timestamp'] as Timestamp?;
-          final bTs = bData['timestamp'] as Timestamp?;
-          return (bTs?.millisecondsSinceEpoch ?? 0).compareTo(
-            aTs?.millisecondsSinceEpoch ?? 0,
+          return ManilaTime.millisOf(bData['timestamp']).compareTo(
+            ManilaTime.millisOf(aData['timestamp']),
           );
         });
 
@@ -2134,10 +3055,8 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         latestBySender[key] = doc;
         continue;
       }
-      final currentTs = current.data()['timestamp'];
-      final nextTs = data['timestamp'];
-      final currentMs = currentTs is Timestamp ? currentTs.millisecondsSinceEpoch : 0;
-      final nextMs = nextTs is Timestamp ? nextTs.millisecondsSinceEpoch : 0;
+      final currentMs = ManilaTime.millisOf(current.data()['timestamp']);
+      final nextMs = ManilaTime.millisOf(data['timestamp']);
       if (nextMs >= currentMs) {
         latestBySender[key] = doc;
       }
@@ -2260,9 +3179,15 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         if (point == null || _isDefaultManila(point)) continue;
         firstPoint ??= point;
         final devName = (dev['deviceName'] ?? 'Tracker').toString();
-        final studentName = (dev['studentName'] ?? '').toString().trim();
+        final parentUid = (dev['parentUid'] ?? '').toString().trim();
+        final childName = parentUid.isEmpty
+            ? ''
+            : (dev['childName'] ?? dev['studentName'] ?? '')
+                .toString()
+                .trim();
         final studentUid = (dev['studentUid'] ?? '').toString().trim();
-        final title = studentName.isNotEmpty ? '$studentName ($devName)' : devName;
+        final title =
+            childName.isNotEmpty ? '$childName ($devName)' : devName;
         final pointLabel = _formatCoordinateValue(point);
         markers.add(
           Marker(
@@ -2288,7 +3213,8 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                       'updatedAt': FieldValue.serverTimestamp(),
                     }, SetOptions(merge: true));
               }
-              if (studentUid.isNotEmpty) {
+              // Legacy student user docs only — parent-only profiles have no UID.
+              if (studentUid.isNotEmpty && !studentUid.startsWith('device:')) {
                 await FirebaseFirestore.instance
                     .collection('users')
                     .doc(studentUid)
@@ -2331,7 +3257,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         : _resolveAlertSenderName(latestData);
     final latestLabel = latestData == null
         ? ''
-        : _formatTimestamp(latestData['timestamp'] as Timestamp?);
+        : _formatTimestamp(latestData['timestamp']);
     final latestPoint = latestData == null
         ? firstPoint
         : _extractAlertCoordinates(latestData, alertId: sosDocs.first.id);
@@ -2354,8 +3280,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
     QueryDocumentSnapshot<Map<String, dynamic>>? actionDoc;
     var actionMs = -1;
     for (final doc in sosDocs) {
-      final ts = doc.data()['timestamp'];
-      final ms = ts is Timestamp ? ts.millisecondsSinceEpoch : 0;
+      final ms = ManilaTime.millisOf(doc.data()['timestamp']);
       if (actionDoc == null || ms >= actionMs) {
         actionDoc = doc;
         actionMs = ms;
@@ -2544,10 +3469,8 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
               if (aIsActive != bIsActive) {
                 return aIsActive ? -1 : 1;
               }
-              final aTs = aData['timestamp'] as Timestamp?;
-              final bTs = bData['timestamp'] as Timestamp?;
-              return (bTs?.millisecondsSinceEpoch ?? 0).compareTo(
-                aTs?.millisecondsSinceEpoch ?? 0,
+              return ManilaTime.millisOf(bData['timestamp']).compareTo(
+                ManilaTime.millisOf(aData['timestamp']),
               );
             });
 
@@ -2559,7 +3482,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
               ),
               Expanded(
                 child: docs.isEmpty
-                    ? const Center(
+                    ? Center(
                         child: Text(
                           'No emergency alerts found.',
                           style: TextStyle(color: AppColors.textSub),
@@ -2568,7 +3491,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                     : ListView.separated(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                   itemCount: docs.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 12),
+                  separatorBuilder: (_, __) => SizedBox(height: 12),
                   itemBuilder: (context, index) {
                     final data = docs[index].data();
                     final sender = _resolveAlertSenderName(data);
@@ -2585,9 +3508,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                     final status = (data['status'] ?? 'unknown')
                         .toString()
                         .toUpperCase();
-                    final timestamp = _formatTimestamp(
-                      data['timestamp'] as Timestamp?,
-                    );
+                    final timestamp = _formatTimestamp(data['timestamp']);
 
                     final isActive = (data['status'] ?? '').toString().toLowerCase() == 'active';
                     final senderInitial = sender.isNotEmpty ? sender[0].toUpperCase() : '!';
@@ -2604,7 +3525,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                               ? const Color(0xFFCB392B).withOpacity(0.35)
                               : AppColors.border,
                         ),
-                        boxShadow: const [
+                        boxShadow: [
                           BoxShadow(
                             color: AppColors.shadow,
                             blurRadius: 10,
@@ -2634,7 +3555,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                             child: Center(
                               child: Text(
                                 senderInitial,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontFamily: 'CormorantGaramond',
                                   fontSize: 20,
                                   color: AppColors.goldLt,
@@ -2643,7 +3564,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 14),
+                          SizedBox(width: 14),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -2936,7 +3857,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
               stream: query.snapshots(),
               builder: (context, snapshot) {
                 if (!snapshot.hasData) {
-                  return const Center(child: CircularProgressIndicator());
+                  return Center(child: CircularProgressIndicator());
                 }
 
                 final docs = snapshot.data!.docs.where((doc) {
@@ -2947,7 +3868,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                 }).toList();
 
                 if (docs.isEmpty) {
-                  return const Center(
+                  return Center(
                     child: Text(
                       'No login records found.',
                       style: TextStyle(color: AppColors.textSub),
@@ -2958,7 +3879,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                 return ListView.separated(
                   padding: const EdgeInsets.all(16),
                   itemCount: docs.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 12),
+                  separatorBuilder: (_, __) => SizedBox(height: 12),
                   itemBuilder: (context, index) {
                     final data = docs[index].data();
                     final status = (data['status'] ?? '').toString();
@@ -2974,7 +3895,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                               ? AppColors.border
                               : const Color(0xFFCB392B).withOpacity(0.3),
                         ),
-                        boxShadow: const [
+                        boxShadow: [
                           BoxShadow(
                             color: AppColors.shadow,
                             blurRadius: 10,
@@ -3077,7 +3998,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                                     ),
                                     child: Text(
                                       'Error: ${data['error']}',
-                                      style: const TextStyle(
+                                      style: TextStyle(
                                         fontSize: 11,
                                         color: Color(0xFF7E1F14),
                                         letterSpacing: 0.3,
@@ -3109,7 +4030,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
       decoration: BoxDecoration(
         color: AppColors.white,
         border: Border.all(color: AppColors.border),
-        boxShadow: const [
+        boxShadow: [
           BoxShadow(
             color: AppColors.shadow,
             blurRadius: 20,
@@ -3127,7 +4048,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
               },
             ),
           ),
-          const SizedBox(width: 14),
+          SizedBox(width: 14),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14),
             decoration: BoxDecoration(
@@ -3136,7 +4057,7 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
             ),
             child: DropdownButton<String>(
               value: _selectedFilter,
-              underline: const SizedBox(),
+              underline: SizedBox(),
               dropdownColor: AppColors.white,
               items: const [
                 DropdownMenuItem(value: 'all', child: Text('All')),
@@ -3165,12 +4086,301 @@ class _AdminMenuItem {
   const _AdminMenuItem(this.title, this.icon);
 }
 
+class _AdminReportsBody extends StatefulWidget {
+  _AdminReportsBody({required this.systemAdminService});
+
+  final SystemAdminService systemAdminService;
+
+  @override
+  State<_AdminReportsBody> createState() => _AdminReportsBodyState();
+}
+
+class _AdminReportsBodyState extends State<_AdminReportsBody> {
+  final ReportDocumentService _docs = ReportDocumentService();
+  final ParentDeviceService _parentDevices = ParentDeviceService();
+  bool _busy = false;
+
+  Future<void> _run(Future<void> Function() action) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await action();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text(
+          'Generate system summaries as structured PDF or DOCX. '
+          'Exports include every device registered by a parent account. '
+          'For student GPS trails, open Movement History Reports.',
+          style: TextStyle(fontFamily: 'JosefinSans', color: AppColors.textSub),
+        ),
+        const SizedBox(height: 16),
+        ElevatedButton.icon(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: AppColors.green,
+            foregroundColor: AppColors.goldLt,
+          ),
+          onPressed: _busy
+              ? null
+              : () => _run(() async {
+                    await widget.systemAdminService.assertCallerIsAdmin();
+                    final report =
+                        await widget.systemAdminService.generateSystemReport();
+                    await widget.systemAdminService.saveGeneratedReport(report);
+                    final admin =
+                        FirebaseAuth.instance.currentUser?.email ?? 'Admin';
+                    final bytes = await _docs.buildSystemReportPdf(
+                      report: report,
+                      generatedBy: admin,
+                    );
+                    await _docs.shareOrPrintPdf(
+                      bytes: bytes,
+                      filename: 'SafeWalk_System_Report.pdf',
+                    );
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('System PDF report generated.'),
+                      ),
+                    );
+                  }),
+          icon: const Icon(Icons.picture_as_pdf_outlined),
+          label: Text(_busy ? 'Working…' : 'Export System Report (PDF)'),
+        ),
+        const SizedBox(height: 12),
+        ElevatedButton.icon(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: AppColors.gold,
+            foregroundColor: AppColors.green,
+          ),
+          onPressed: _busy
+              ? null
+              : () => _run(() async {
+                    await widget.systemAdminService.assertCallerIsAdmin();
+                    final report =
+                        await widget.systemAdminService.generateSystemReport();
+                    await widget.systemAdminService.saveGeneratedReport(report);
+                    final admin =
+                        FirebaseAuth.instance.currentUser?.email ?? 'Admin';
+                    final bytes = await _docs.buildSystemReportDocx(
+                      report: report,
+                      generatedBy: admin,
+                    );
+                    await _docs.shareOrPrintPdf(
+                      bytes: bytes,
+                      filename: 'SafeWalk_System_Report.docx',
+                    );
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('System DOCX report generated.'),
+                      ),
+                    );
+                  }),
+          icon: const Icon(Icons.description_outlined),
+          label: const Text('Export System Report (DOCX)'),
+        ),
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+          onPressed: _busy
+              ? null
+              : () => _run(() async {
+                    final report =
+                        await widget.systemAdminService.generateSystemReport();
+                    await widget.systemAdminService.saveGeneratedReport(report);
+                    final html = SystemAdminService.formatReportAsHtml(report);
+                    await printReportHtml(
+                      title: 'SafeWalk System Report',
+                      content: html,
+                    );
+                  }),
+          icon: const Icon(Icons.print_outlined),
+          label: const Text('Print-friendly HTML'),
+        ),
+        const SizedBox(height: 24),
+        Text(
+          'Devices registered by parent accounts',
+          style: TextStyle(
+            fontFamily: 'JosefinSans',
+            fontWeight: FontWeight.w700,
+            fontSize: 15,
+            color: AppColors.green,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          'Live list from parent registrations (same roster included in PDF/DOCX exports).',
+          style: TextStyle(
+            fontFamily: 'JosefinSans',
+            fontSize: 12,
+            color: AppColors.textSub,
+          ),
+        ),
+        const SizedBox(height: 12),
+        StreamBuilder<List<QueryDocumentSnapshot<Map<String, dynamic>>>>(
+          stream: _parentDevices.watchAdminConnectedDevices(),
+          builder: (context, snap) {
+            if (snap.hasError) {
+              return Text(
+                'Could not load parent devices: ${snap.error}',
+                style: TextStyle(
+                  fontFamily: 'JosefinSans',
+                  color: Colors.red.shade700,
+                ),
+              );
+            }
+            if (!snap.hasData) {
+              return const Padding(
+                padding: EdgeInsets.symmetric(vertical: 24),
+                child: Center(child: CircularProgressIndicator()),
+              );
+            }
+            final docs = snap.data!;
+            if (docs.isEmpty) {
+              return Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: AppColors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppColors.border),
+                ),
+                child: Text(
+                  'No parent-registered devices yet.',
+                  style: TextStyle(
+                    fontFamily: 'JosefinSans',
+                    color: AppColors.textSub,
+                  ),
+                ),
+              );
+            }
+            return Column(
+              children: [
+                for (final doc in docs)
+                  _ParentRegisteredDeviceReportTile(data: doc.data()),
+              ],
+            );
+          },
+        ),
+        const SizedBox(height: 20),
+        Text(
+          'Tip: use the Movement History Reports menu for filtered GPS trails, map view, and PDF/DOCX movement exports.',
+          style: TextStyle(
+            fontFamily: 'JosefinSans',
+            fontSize: 12,
+            color: AppColors.textSub,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ParentRegisteredDeviceReportTile extends StatelessWidget {
+  const _ParentRegisteredDeviceReportTile({required this.data});
+
+  final Map<String, dynamic> data;
+
+  @override
+  Widget build(BuildContext context) {
+    final deviceId = (data['deviceId'] ?? '—').toString();
+    final deviceName = (data['deviceName'] ?? 'Safewalk Device').toString();
+    final parentName = (data['parentName'] ?? 'Parent').toString();
+    final parentEmail = (data['parentEmail'] ?? '').toString();
+    final childName =
+        (data['childName'] ?? data['studentName'] ?? '—').toString();
+    final status =
+        (data['registrationStatus'] ?? 'active').toString().toUpperCase();
+    final source = (data['registrationSource'] ?? 'parent_app').toString();
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  deviceName,
+                  style: TextStyle(
+                    fontFamily: 'JosefinSans',
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.green,
+                  ),
+                ),
+              ),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: AppColors.cream,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  status,
+                  style: TextStyle(
+                    fontFamily: 'JosefinSans',
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.green,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Device ID: $deviceId',
+            style: TextStyle(
+              fontFamily: 'JosefinSans',
+              fontSize: 12,
+              color: AppColors.textSub,
+            ),
+          ),
+          Text(
+            'Parent: $parentName'
+            '${parentEmail.isEmpty ? '' : ' · $parentEmail'}',
+            style: TextStyle(
+              fontFamily: 'JosefinSans',
+              fontSize: 12,
+              color: AppColors.textSub,
+            ),
+          ),
+          Text(
+            'Child: $childName · Source: $source',
+            style: TextStyle(
+              fontFamily: 'JosefinSans',
+              fontSize: 12,
+              color: AppColors.textSub,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// A compact label-value row used inside admin cards.
 class _AdminInfoRow extends StatelessWidget {
   final String label;
   final String value;
 
-  const _AdminInfoRow(this.label, this.value, {super.key});
+  _AdminInfoRow(this.label, this.value, {super.key});
 
   @override
   Widget build(BuildContext context) {
@@ -3179,7 +4389,7 @@ class _AdminInfoRow extends StatelessWidget {
       children: [
         Text(
           '$label: ',
-          style: const TextStyle(
+          style: TextStyle(
             fontSize: 11,
             color: AppColors.textSub,
             fontWeight: FontWeight.w500,
@@ -3189,7 +4399,7 @@ class _AdminInfoRow extends StatelessWidget {
         Expanded(
           child: Text(
             value,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 11,
               color: AppColors.textMain,
               letterSpacing: 0.3,
@@ -3208,7 +4418,7 @@ class _LuxurySummaryCard extends StatelessWidget {
   final IconData icon;
   final Stream<QuerySnapshot> stream;
 
-  const _LuxurySummaryCard({
+  _LuxurySummaryCard({
     required this.title,
     required this.icon,
     required this.stream,
@@ -3222,7 +4432,7 @@ class _LuxurySummaryCard extends StatelessWidget {
           color: AppColors.white,
           borderRadius: BorderRadius.circular(16),
           border: Border.all(color: AppColors.border),
-          boxShadow: const [
+          boxShadow: [
             BoxShadow(
               color: AppColors.shadow,
               blurRadius: 20,
@@ -3275,10 +4485,10 @@ class _LuxurySummaryCard extends StatelessWidget {
                           fontWeight: FontWeight.w300,
                         ),
                       ),
-                      const SizedBox(height: 6),
+                      SizedBox(height: 6),
                       Text(
                         '$count',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontFamily: 'CormorantGaramond',
                           fontSize: 34,
                           fontWeight: FontWeight.w300,
@@ -3301,7 +4511,7 @@ class _LuxuryPanel extends StatelessWidget {
   final String title;
   final Widget child;
 
-  const _LuxuryPanel({required this.title, required this.child});
+  _LuxuryPanel({required this.title, required this.child});
 
   @override
   Widget build(BuildContext context) {
@@ -3310,7 +4520,7 @@ class _LuxuryPanel extends StatelessWidget {
         color: AppColors.white,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: AppColors.border),
-        boxShadow: const [
+        boxShadow: [
           BoxShadow(
             color: AppColors.shadow,
             blurRadius: 24,
@@ -3340,7 +4550,7 @@ class _LuxuryPanel extends StatelessWidget {
                       borderRadius: BorderRadius.circular(2),
                     ),
                   ),
-                  const SizedBox(width: 10),
+                  SizedBox(width: 10),
                   Expanded(
                     child: Text(
                       title,
@@ -3367,7 +4577,7 @@ class _AdminSearchField extends StatelessWidget {
   final String hint;
   final ValueChanged<String> onChanged;
 
-  const _AdminSearchField({required this.hint, required this.onChanged});
+  _AdminSearchField({required this.hint, required this.onChanged});
 
   @override
   Widget build(BuildContext context) {
@@ -3380,9 +4590,9 @@ class _AdminSearchField extends StatelessWidget {
         onChanged: onChanged,
         decoration: InputDecoration(
           hintText: hint,
-          hintStyle: const TextStyle(color: AppColors.textSub),
+          hintStyle: TextStyle(color: AppColors.textSub),
           border: InputBorder.none,
-          prefixIcon: const Icon(Icons.search, color: AppColors.green),
+          prefixIcon: Icon(Icons.search, color: AppColors.green),
           contentPadding: const EdgeInsets.symmetric(
             horizontal: 14,
             vertical: 14,
@@ -3396,7 +4606,7 @@ class _AdminSearchField extends StatelessWidget {
 class _MiniTag extends StatelessWidget {
   final String label;
 
-  const _MiniTag({required this.label});
+  _MiniTag({required this.label});
 
   @override
   Widget build(BuildContext context) {
@@ -3409,7 +4619,7 @@ class _MiniTag extends StatelessWidget {
       ),
       child: Text(
         label,
-        style: const TextStyle(
+        style: TextStyle(
           fontSize: 10,
           color: AppColors.textSub,
           letterSpacing: 0.3,
@@ -3479,20 +4689,132 @@ class _AdminVinesPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-// keep same color theme used by your login page
-class AppColors {
-  static const white = Color(0xFFFFFFFF);
-  static const offWhite = Color(0xFFF7F5F0);
-  static const cream = Color(0xFFF0EBE0);
-  static const gold = Color(0xFFC9A551);
-  static const goldDark = Color(0xFFA8843A);
-  static const goldLt = Color(0xFFE8D08A);
-  static const green = Color(0xFF0B2C1E);
-  static const greenMid = Color(0xFF134D33);
-  static const bright = Color(0xFF2CA86E);
-  static const border = Color(0x55C9A551);
-  static const glass = Color(0xFFFFFFFF);
-  static const shadow = Color(0x14000000);
-  static const textMain = Color(0xFF1A1A1A);
-  static const textSub = Color(0xFF888880);
+class _EmergencySettingsPanel extends StatefulWidget {
+  const _EmergencySettingsPanel();
+
+  @override
+  State<_EmergencySettingsPanel> createState() => _EmergencySettingsPanelState();
 }
+
+class _EmergencySettingsPanelState extends State<_EmergencySettingsPanel> {
+  final _settings = SystemSettingsService();
+  final _institutionCtrl = TextEditingController();
+  final _cooldownCtrl = TextEditingController();
+  final _voiceCtrl = TextEditingController();
+  final _shareTtlCtrl = TextEditingController();
+  bool _requireGuardian = true;
+  bool _autoShare = true;
+  bool _loading = true;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _institutionCtrl.dispose();
+    _cooldownCtrl.dispose();
+    _voiceCtrl.dispose();
+    _shareTtlCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final data = await _settings.getEmergencySettings();
+    if (!mounted) return;
+    setState(() {
+      _institutionCtrl.text = (data['institutionName'] ?? '').toString();
+      _cooldownCtrl.text = '${data['sosCooldownSeconds'] ?? 20}';
+      _voiceCtrl.text = '${data['voiceConfirmWindowMs'] ?? 3500}';
+      _shareTtlCtrl.text = '${data['locationShareTtlHours'] ?? 24}';
+      _requireGuardian = data['requireGuardianBeforeSos'] == true;
+      _autoShare = data['autoCreateLocationShareOnSos'] != false;
+      _loading = false;
+    });
+  }
+
+  Future<void> _save() async {
+    setState(() => _saving = true);
+    try {
+      await _settings.saveEmergencySettings({
+        'institutionName': _institutionCtrl.text.trim(),
+        'sosCooldownSeconds': int.tryParse(_cooldownCtrl.text.trim()) ?? 20,
+        'voiceConfirmWindowMs': int.tryParse(_voiceCtrl.text.trim()) ?? 3500,
+        'locationShareTtlHours': int.tryParse(_shareTtlCtrl.text.trim()) ?? 24,
+        'requireGuardianBeforeSos': _requireGuardian,
+        'autoCreateLocationShareOnSos': _autoShare,
+      });
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Emergency settings saved.')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Save failed: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    return _LuxuryPanel(
+      title: 'EMERGENCY SETTINGS',
+      child: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          TextField(
+            controller: _institutionCtrl,
+            decoration: const InputDecoration(labelText: 'Institution / system name'),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _cooldownCtrl,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(labelText: 'SOS cooldown (seconds)'),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _voiceCtrl,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: 'Voice confirm window (ms)',
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _shareTtlCtrl,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: 'Location share link TTL (hours)',
+            ),
+          ),
+          SwitchListTile(
+            title: const Text('Require guardian before SOS'),
+            value: _requireGuardian,
+            onChanged: (v) => setState(() => _requireGuardian = v),
+          ),
+          SwitchListTile(
+            title: const Text('Auto-create location share on SOS'),
+            value: _autoShare,
+            onChanged: (v) => setState(() => _autoShare = v),
+          ),
+          const SizedBox(height: 12),
+          ElevatedButton(
+            onPressed: _saving ? null : _save,
+            child: Text(_saving ? 'Saving…' : 'Save settings'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+

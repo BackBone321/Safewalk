@@ -1,18 +1,23 @@
 import 'dart:async';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 
 import '../auth/auth_service.dart';
+import '../config/app_config.dart';
 import '../login_dashboard/login_page.dart';
-import '../utils/google_maps_web_guard.dart';
-import 'guardian_contacts_panel.dart';
+import '../main.dart' show themeController;
+import '../models/guardian_contact.dart';
+import '../services/parent_device_service.dart';
+import '../services/relationship_service.dart';
+import '../theme/app_theme.dart';
+import 'live_tracking_panel.dart';
+import 'location_history_page.dart';
+import 'my_devices_page.dart';
 
 class ParentDashboardPage extends StatefulWidget {
   const ParentDashboardPage({super.key});
@@ -25,14 +30,12 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   int _selectedNavIndex = 0;
   static const String _hf = 'CormorantGaramond';
   static const String _bf = 'JosefinSans';
-  static const LatLng _defaultMapCenter = LatLng(14.5995, 120.9842);
-  static final Set<Factory<OneSequenceGestureRecognizer>>
-  _mapGestureRecognizers = <Factory<OneSequenceGestureRecognizer>>{
-    Factory<OneSequenceGestureRecognizer>(() => EagerGestureRecognizer()),
-  };
 
   final AuthService _authService = AuthService();
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  final RelationshipService _relationshipService = RelationshipService();
+  final ParentDeviceService _parentDeviceService = ParentDeviceService();
+  final Set<String> _autoPinnedLbsDeviceIds = <String>{};
 
   bool _isLoading = true;
   bool _isProfileSheetOpen = false;
@@ -53,35 +56,46 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   String _childUid = '';
   String _childName = 'Student';
   String _childPhone = '';
-  String _childRoute = 'Main Campus -> Dorm Block C';
+  String _childRoute = AppConfig.defaultRouteLabel.isEmpty
+      ? 'Not set'
+      : AppConfig.defaultRouteLabel;
   bool _childSessionActive = false;
   double _childDistanceKm = 1.2;
 
   String _deviceId = 'Not linked';
   String _deviceName = 'No linked device';
   String _deviceLocation = 'Unknown';
+  String _childLocationAgeLabel = '';
   String _deviceStatus = 'offline';
   LatLng? _childDeviceCoordinates;
+  DateTime? _childLastLocationUpdate;
+  bool _childLocationSharingEnabled = true;
+  bool _childGpsAvailable = false;
+  bool _liveTrackingEnabled = true;
+  String _childLocationSource = 'none';
   BitmapDescriptor? _sosMarkerIcon;
   BitmapDescriptor? _ackMarkerIcon;
   BitmapDescriptor? _unresolvedMarkerIcon;
   BitmapDescriptor? _respondedMarkerIcon;
-  GoogleMapController? _parentMapController;
-  LatLng? _lastFocusedParentMapPoint;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
   _childUserStreamSub;
   StreamSubscription<dynamic>? _childDeviceStreamSub;
   Map<String, dynamic> _latestChildDocData = const {};
   Map<String, dynamic> _latestDeviceDocData = const {};
+  String _sosGpsRefreshForAlertId = '';
 
   bool _alertsEnabled = true;
   bool _smsAlertsEnabled = true;
   bool _emailAlertsEnabled = true;
-
-  bool get _mobileMapLiteMode => false;
+  final Set<String> _notifiedAlertIds = <String>{};
+  bool _initialGuardianAlertsHandled = false;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>?
+  _guardianAlertsNotifySub;
 
   final List<_NavItem> _navItems = const [
     _NavItem('Child', Icons.shield_outlined),
+    _NavItem('Devices', Icons.videocam_outlined),
+    _NavItem('History', Icons.route_outlined),
     _NavItem('Alerts', Icons.notifications_none_rounded),
     _NavItem('Profile', Icons.person_outline),
   ];
@@ -119,7 +133,20 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     return LatLng(lat, lng);
   }
 
+  bool _isPlaceholderLocationText(String? raw) {
+    final t = (raw ?? '').trim().toLowerCase();
+    return t.isEmpty ||
+        t == 'unknown' ||
+        t == 'pending' ||
+        t == 'location removed' ||
+        t == 'location removed (issue fixed)' ||
+        t == 'no sos location yet' ||
+        t == '—' ||
+        t == '-';
+  }
+
   LatLng? _coordinatesFromText(String text) {
+    if (_isPlaceholderLocationText(text)) return null;
     final match = RegExp(
       r'(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)',
     ).firstMatch(text);
@@ -133,6 +160,13 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
 
   LatLng? _extractDeviceCoordinates(Map<String, dynamic> data) {
     final candidates = <LatLng>[];
+
+    // Prefer numeric fields first — string labels like "Location removed" are junk.
+    final direct = _coordinatesFromValues(
+      data['latitude'] ?? data['lat'],
+      data['longitude'] ?? data['lng'] ?? data['lon'],
+    );
+    if (direct != null) candidates.add(direct);
 
     final coordinates = data['coordinates'];
     if (coordinates is GeoPoint) {
@@ -163,17 +197,34 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       if (parsedText != null) candidates.add(parsedText);
     }
 
-    final direct = _coordinatesFromValues(
-      data['latitude'] ?? data['lat'],
-      data['longitude'] ?? data['lng'] ?? data['lon'],
-    );
-    if (direct != null) candidates.add(direct);
-
     if (candidates.isEmpty) return null;
     for (final c in candidates) {
       if (!_isDefaultManila(c)) return c;
     }
     return candidates.first;
+  }
+
+  /// SOS pin: alert coords first, then live/cached device coords.
+  LatLng? _resolveSosMapPoint(Map<String, dynamic> alertData) {
+    final fromAlert = _extractAlertCoordinates(alertData);
+    if (fromAlert != null && !_isDefaultManila(fromAlert)) return fromAlert;
+
+    final alertDeviceId = (alertData['deviceId'] ?? '').toString().trim();
+    final activeDevice = _deviceId.trim();
+    final deviceMatches = alertDeviceId.isEmpty ||
+        activeDevice.isEmpty ||
+        alertDeviceId == activeDevice ||
+        alertDeviceId == (_latestDeviceDocData['deviceId'] ?? '').toString();
+
+    if (deviceMatches) {
+      final fromCache = _extractDeviceCoordinates(_latestDeviceDocData);
+      if (fromCache != null && !_isDefaultManila(fromCache)) return fromCache;
+      if (_childDeviceCoordinates != null &&
+          !_isDefaultManila(_childDeviceCoordinates)) {
+        return _childDeviceCoordinates;
+      }
+    }
+    return fromAlert;
   }
 
   bool _isDefaultManila(LatLng? p) {
@@ -193,6 +244,13 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
 
     final candidates = <LatLng>[];
 
+    // Numeric fields first (string "pending" / "Location removed" are ignored).
+    final direct = _coordinatesFromValues(
+      data['latitude'] ?? data['lat'],
+      data['longitude'] ?? data['lng'] ?? data['lon'],
+    );
+    if (direct != null) candidates.add(direct);
+
     final coordinates = data['coordinates'];
     if (coordinates is GeoPoint) {
       if (_isValidLatLng(coordinates.latitude, coordinates.longitude)) {
@@ -205,12 +263,6 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       );
       if (nested != null) candidates.add(nested);
     }
-
-    final direct = _coordinatesFromValues(
-      data['latitude'] ?? data['lat'],
-      data['longitude'] ?? data['lng'] ?? data['lon'],
-    );
-    if (direct != null) candidates.add(direct);
 
     final location = data['location'];
     if (location is GeoPoint) {
@@ -235,25 +287,34 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     final triggeredBy = (data['triggeredBy'] ?? '').toString().toLowerCase();
     final alertStudentUid =
         (data['studentUid'] ?? data['uid'] ?? '').toString().trim();
+    final alertDeviceId = (data['deviceId'] ?? '').toString().trim();
+    final activeDevice = _deviceId.trim();
     final isThisChild = alertStudentUid.isEmpty ||
         alertStudentUid == _childUid ||
-        alertStudentUid == 'safewalk_device_001';
+        (alertDeviceId.isNotEmpty &&
+            activeDevice.isNotEmpty &&
+            alertDeviceId == activeDevice);
     final phonePoint = isThisChild ? _childDeviceCoordinates : null;
     final phoneValid =
         phonePoint != null && !_isDefaultManila(phonePoint);
 
-    // Approximate cell-tower (LBS) pins are often wrong — prefer the child's
-    // live phone GPS when we have it for this student.
+    // Firmware writes FRESH_GPS / LBS_APPROXIMATE; older docs use device_gps /
+    // device_lbs. Treat real satellite fixes as authoritative device pins.
+    final isFreshDeviceGps = locationSource == 'device_gps' ||
+        locationSource == 'fresh_gps' ||
+        locationSource == 'gps';
     final isApproximateDeviceFix = locationSource == 'device_lbs' ||
+        locationSource == 'lbs_approximate' ||
         locationSource == 'last_known' ||
-        (triggeredBy == 'iot_device' && locationSource != 'device_gps');
+        locationSource == 'none';
     if (isApproximateDeviceFix && phoneValid) {
       return phonePoint;
     }
     if (locationSource.startsWith('phone_gps') && rawAlertPoint != null) {
       return rawAlertPoint;
     }
-    if (rawAlertPoint != null && locationSource == 'device_gps') {
+    if (rawAlertPoint != null &&
+        (isFreshDeviceGps || triggeredBy == 'iot_device')) {
       return rawAlertPoint;
     }
     if (phoneValid) return phonePoint;
@@ -401,40 +462,6 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueRed);
   }
 
-  LatLng get _childMapCenter => _childDeviceCoordinates ?? _defaultMapCenter;
-
-  bool _isSamePoint(LatLng a, LatLng b) {
-    const tolerance = 0.00001;
-    return (a.latitude - b.latitude).abs() <= tolerance &&
-        (a.longitude - b.longitude).abs() <= tolerance;
-  }
-
-  void _focusParentMapOnPoint(
-    LatLng point, {
-    double zoom = 16,
-    bool force = false,
-  }) {
-    final controller = _parentMapController;
-    if (controller == null) return;
-    if (!force &&
-        _lastFocusedParentMapPoint != null &&
-        _isSamePoint(_lastFocusedParentMapPoint!, point)) {
-      return;
-    }
-    _lastFocusedParentMapPoint = point;
-    try {
-      controller
-          .animateCamera(
-            CameraUpdate.newCameraPosition(
-              CameraPosition(target: point, zoom: zoom),
-            ),
-          )
-          .catchError((_) {});
-    } catch (e) {
-      debugPrint('Parent Google Map not ready yet: $e');
-    }
-  }
-
   String _formatTimestamp(Timestamp? ts) {
     if (ts == null) return 'Unknown time';
     var dt = ts.toDate().toLocal();
@@ -539,6 +566,103 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),
     );
+  }
+
+  /// High-accuracy phone GPS → linked device + open SOS alerts (exact “where I am”).
+  Future<void> _pinDeviceToMyExactGps({bool quiet = false}) async {
+    final deviceId = _deviceId.trim();
+    if (deviceId.isEmpty ||
+        deviceId == 'Not linked' ||
+        deviceId.startsWith('Student Device')) {
+      if (!quiet) {
+        _showActionSnack('No Safewalk device selected.', isError: true);
+      }
+      return;
+    }
+    final parentUid = _parentUid.trim().isNotEmpty
+        ? _parentUid.trim()
+        : (FirebaseAuth.instance.currentUser?.uid ?? '');
+    if (parentUid.isEmpty) {
+      if (!quiet) {
+        _showActionSnack('Not signed in as parent.', isError: true);
+      }
+      return;
+    }
+
+    if (!quiet) _showActionSnack('Getting your exact GPS…');
+    try {
+      final pin = await _parentDeviceService.pinExactPhoneGps(
+        parentUid: parentUid,
+        deviceId: deviceId,
+      );
+      final point = LatLng(pin.lat, pin.lng);
+      final label =
+          '${point.latitude.toStringAsFixed(6)}, ${point.longitude.toStringAsFixed(6)}';
+      if (!mounted) return;
+      setState(() {
+        _childDeviceCoordinates = point;
+        _childGpsAvailable = true;
+        _deviceLocation = '$label · PHONE GPS';
+        _childLocationSource = 'phone_gps_exact';
+        _childLastLocationUpdate = DateTime.now();
+        _deviceStatus = 'active';
+        _latestDeviceDocData = {
+          ..._latestDeviceDocData,
+          'location': label,
+          'latitude': point.latitude,
+          'longitude': point.longitude,
+          'coordinates': GeoPoint(point.latitude, point.longitude),
+          'locationSource': 'phone_gps_exact',
+          'locationCleared': false,
+        };
+      });
+      _autoPinnedLbsDeviceIds.add(deviceId);
+      _showActionSnack(
+        quiet
+            ? 'Replaced approximate LBS with your exact GPS (±${pin.accuracyMeters.round()}m).'
+            : 'Device pinned to your exact GPS ($label, ±${pin.accuracyMeters.round()}m).',
+      );
+      if (_childUid.isNotEmpty) {
+        unawaited(_loadChildData(_childUid));
+      }
+    } catch (e) {
+      if (!quiet) {
+        _showActionSnack(
+          e.toString().replaceFirst('Bad state: ', ''),
+          isError: true,
+        );
+      } else {
+        debugPrint('Auto pin phone GPS skipped: $e');
+      }
+    }
+  }
+
+  void _maybeAutoPinLbsWithPhoneGps(Map<String, dynamic>? deviceData) {
+    if (deviceData == null || deviceData.isEmpty) return;
+    final deviceId =
+        (deviceData['deviceId'] ?? _deviceId).toString().trim();
+    if (deviceId.isEmpty ||
+        deviceId == 'Not linked' ||
+        _autoPinnedLbsDeviceIds.contains(deviceId)) {
+      return;
+    }
+    final src = _normalizeLocationSource(
+      deviceData['locationSource'] ?? deviceData['gpsSource'],
+    );
+    final cleared = deviceData['locationCleared'] == true;
+    final needsPin = cleared ||
+        _isApproximateLbsSource(src) ||
+        src == 'none' ||
+        src.isEmpty;
+    if (!needsPin) return;
+    // Only auto-replace when there is no fresh satellite fix already.
+    if (_isSatelliteGpsSource(src) && src.startsWith('phone_gps')) return;
+    if (_isSatelliteGpsSource(src) &&
+        (src == 'fresh_gps' || src == 'device_gps' || src == 'gps')) {
+      return;
+    }
+    _autoPinnedLbsDeviceIds.add(deviceId);
+    unawaited(_pinDeviceToMyExactGps(quiet: true));
   }
 
   Future<void> _acknowledgeAlert(String alertId) async {
@@ -689,19 +813,64 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   void initState() {
     super.initState();
     _prepareMapMarkers();
-    _loadDashboard();
+    _loadDashboard(); // starts alert notifications after linked students load
   }
 
   @override
   void dispose() {
     _childUserStreamSub?.cancel();
     _childDeviceStreamSub?.cancel();
-    _parentMapController?.dispose();
+    _guardianAlertsNotifySub?.cancel();
     _profileNameCtrl.dispose();
     _profilePhoneCtrl.dispose();
     _inviteStudentUidCtrl.dispose();
     _inviteStudentPhoneCtrl.dispose();
     super.dispose();
+  }
+
+  void _subscribeToGuardianAlertNotifications() {
+    _guardianAlertsNotifySub?.cancel();
+    final parentUid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    _guardianAlertsNotifySub = _guardianAlertStream(parentUid, const [])
+        ?.listen((snapshot) {
+      if (!mounted) return;
+      final matching = snapshot.docs.where((doc) {
+        final data = doc.data();
+        final type = (data['type'] ?? '').toString().toLowerCase();
+        final status = (data['status'] ?? '').toString().toLowerCase();
+        final isEmergency = type == 'sos' ||
+            type == 'voice_help' ||
+            type == 'emergency';
+        final isOpen = status == 'active' || status == 'verifying_speech';
+        return isEmergency && isOpen && _doesAlertMatchParent(data);
+      }).toList();
+
+      if (!_initialGuardianAlertsHandled) {
+        _initialGuardianAlertsHandled = true;
+        for (final doc in matching) {
+          _notifiedAlertIds.add(doc.id);
+        }
+        if (_alertsEnabled && matching.isNotEmpty) {
+          final data = matching.first.data();
+          final msg =
+              (data['message'] ?? 'Emergency SOS active!').toString();
+          _showActionSnack('ACTIVE EMERGENCY ALERT: $msg', isError: true);
+        }
+        return;
+      }
+
+      for (final doc in matching) {
+        if (_notifiedAlertIds.contains(doc.id)) continue;
+        _notifiedAlertIds.add(doc.id);
+        if (!_alertsEnabled) continue;
+        final data = doc.data();
+        final msg =
+            (data['message'] ?? 'Emergency SOS triggered!').toString();
+        _showActionSnack('NEW EMERGENCY ALERT: $msg', isError: true);
+      }
+    }, onError: (Object e) {
+      debugPrint('Parent guardian alert notify stream error: $e');
+    });
   }
 
   Future<void> _loadDashboard() async {
@@ -722,7 +891,6 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           .get();
       final parentData = parentDoc.data() ?? <String, dynamic>{};
       final parentPhone = (parentData['phoneNumber'] ?? '').toString();
-      final normalizedParentPhone = _normalizePhoneForLookup(parentPhone);
       if (!mounted) return;
       setState(() {
         _parentUid = currentUser.uid;
@@ -738,58 +906,20 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             (settingsDoc.data()?['emailAlertsEnabled'] as bool?) ?? true;
       });
 
-      var linkedStudents = await _fetchLinkedStudents(
+      // Parent-only: children come ONLY from active device assignments.
+      // Legacy student-account links (e.g. old "John") are ignored.
+      final linkedStudents = await _fetchLinkedStudents(
         parentUid: currentUser.uid,
-        normalizedParentPhone: normalizedParentPhone,
       );
-      if (linkedStudents.isEmpty) {
-        final configuredUid = (settingsDoc.data()?['childUid'] ?? '')
-            .toString()
-            .trim();
-        final device = await _findChildDevice(
-          childUid: configuredUid,
-          childDeviceId: '',
-          rawPhone: '',
-        );
-        if (device != null) {
-          final data = device.data;
-          final studentUid = (data['studentUid'] ?? configuredUid)
-              .toString()
-              .trim();
-          final deviceId = (data['deviceId'] ?? device.id).toString();
-          var studentName = (data['studentName'] ?? 'Student').toString();
-          var studentPhone = '';
-          if (studentUid.isNotEmpty) {
-            final studentDoc = await _firestore
-                .collection('users')
-                .doc(studentUid)
-                .get();
-            if (studentDoc.exists) {
-              studentName = (studentDoc.data()?['fullName'] ?? studentName)
-                  .toString();
-              studentPhone = (studentDoc.data()?['phoneNumber'] ?? '')
-                  .toString();
-            }
-          }
-          linkedStudents = [
-            _LinkedStudent(
-              uid: studentUid.isNotEmpty ? studentUid : device.id,
-              name: studentName.trim().isEmpty ? 'Student' : studentName,
-              phone: studentPhone,
-              deviceId: deviceId,
-            ),
-          ];
-        }
-      }
       if (!mounted) return;
       setState(() => _linkedStudents = linkedStudents);
 
       String configuredChildUid = (settingsDoc.data()?['childUid'] ?? '')
           .toString()
           .trim();
-      final hasConfiguredChild = linkedStudents.any(
-        (student) => student.uid == configuredChildUid,
-      );
+      // Ignore saved student-account UIDs — only device: keys are valid now.
+      final hasConfiguredChild = configuredChildUid.startsWith('device:') &&
+          linkedStudents.any((child) => child.uid == configuredChildUid);
       if (!hasConfiguredChild) {
         configuredChildUid = linkedStudents.isNotEmpty
             ? linkedStudents.first.uid
@@ -801,9 +931,11 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       } else if (mounted) {
         setState(() {
           _childUid = '';
-          _childName = 'Student';
+          _childName = 'Child';
           _childPhone = '';
-          _childRoute = 'Main Campus -> Dorm Block C';
+          _childRoute = AppConfig.defaultRouteLabel.isEmpty
+              ? 'Not set'
+              : AppConfig.defaultRouteLabel;
           _childSessionActive = false;
           _childDistanceKm = 0;
           _deviceId = 'Not linked';
@@ -811,7 +943,17 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           _deviceLocation = 'Unknown';
           _deviceStatus = 'offline';
           _childDeviceCoordinates = null;
+          _childLastLocationUpdate = null;
+          _childLocationSharingEnabled = true;
+          _childGpsAvailable = false;
+          _childLocationAgeLabel = '';
+          _childLocationSource = 'none';
         });
+      }
+
+      // Start after links/parentUid are loaded so HELP/SOS alerts match.
+      if (mounted) {
+        _subscribeToGuardianAlertNotifications();
       }
     } catch (e) {
       _showActionSnack('Failed to load parent dashboard: $e', isError: true);
@@ -820,73 +962,51 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     }
   }
 
+  /// Children for this parent = active Safewalk devices only (`device:<id>`).
+  /// Old student-account links are intentionally not loaded.
   Future<List<_LinkedStudent>> _fetchLinkedStudents({
     required String parentUid,
-    required String normalizedParentPhone,
   }) async {
     if (parentUid.trim().isEmpty) return const [];
 
-    final byUid = await _firestore
-        .collection('parent_student_links')
+    final uniqueByDevice = <String, _LinkedStudent>{};
+
+    final assignments = await _firestore
+        .collection('parent_device_assignments')
         .where('parentUid', isEqualTo: parentUid)
         .limit(100)
         .get();
-
-    final byPhone = byUid.docs.isEmpty && normalizedParentPhone.isNotEmpty
-        ? await _firestore
-              .collection('parent_student_links')
-              .where('parentPhoneNormalized', isEqualTo: normalizedParentPhone)
-              .limit(100)
-              .get()
-        : null;
-
-    final docs = byUid.docs.isNotEmpty
-        ? byUid.docs
-        : (byPhone?.docs ?? const []);
-    final uniqueByStudentUid = <String, _LinkedStudent>{};
-
-    for (final doc in docs) {
+    for (final doc in assignments.docs) {
       final data = doc.data();
-      final status = (data['status'] ?? 'accepted').toString().toLowerCase();
-      if (status != 'accepted') continue;
-
-      final studentUid = (data['studentUid'] ?? '').toString().trim();
-      if (studentUid.isEmpty) continue;
-
-      final studentDoc = await _firestore
-          .collection('users')
-          .doc(studentUid)
-          .get();
-
-      var studentName = (data['studentName'] ?? '').toString().trim();
-      var studentPhone = (data['studentPhone'] ?? '').toString().trim();
-      String studentDeviceId = '';
-
-      if (studentDoc.exists) {
-        studentDeviceId = (studentDoc.data()?['linkedDeviceId'] ?? '')
-            .toString()
-            .trim();
-        if (studentName.isEmpty) {
-          studentName = (studentDoc.data()?['fullName'] ?? 'Student')
-              .toString()
-              .trim();
-        }
-        if (studentPhone.isEmpty) {
-          studentPhone = (studentDoc.data()?['phoneNumber'] ?? '')
-              .toString()
-              .trim();
-        }
+      final reg = (data['registrationStatus'] ?? '')
+          .toString()
+          .toLowerCase();
+      if (data['isActive'] == false ||
+          reg == 'unpaired' ||
+          reg == 'deactivated' ||
+          reg == 'rejected') {
+        continue;
       }
-
-      uniqueByStudentUid[studentUid] = _LinkedStudent(
-        uid: studentUid,
-        name: studentName.isEmpty ? 'Student' : studentName,
-        phone: studentPhone,
-        deviceId: studentDeviceId,
+      final active = data['isActive'] == true ||
+          reg == 'active' ||
+          reg == 'approved';
+      if (!active) continue;
+      final deviceId = (data['deviceId'] ?? '').toString().trim();
+      if (deviceId.isEmpty) continue;
+      final key = 'device:$deviceId';
+      final name =
+          (data['childName'] ?? data['studentName'] ?? data['deviceName'] ?? 'Child')
+              .toString()
+              .trim();
+      uniqueByDevice[deviceId] = _LinkedStudent(
+        uid: key,
+        name: name.isEmpty ? 'Child' : name,
+        phone: '',
+        deviceId: deviceId,
       );
     }
 
-    final result = uniqueByStudentUid.values.toList()
+    final result = uniqueByDevice.values.toList()
       ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     return result;
   }
@@ -918,7 +1038,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       return;
     }
 
-    final linkId = '${parentUid}_$targetUid';
+    final linkId = RelationshipService.linkDocId(parentUid, targetUid);
     final linkDoc = await _firestore
         .collection('parent_student_links')
         .doc(linkId)
@@ -928,6 +1048,17 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         .toLowerCase();
     if (linkDoc.exists && linkStatus == 'accepted') {
       _showActionSnack('Student is already linked to your account.');
+      return;
+    }
+
+    final inviteDoc = await _firestore
+        .collection('parent_student_invitations')
+        .doc(linkId)
+        .get();
+    final inviteStatus =
+        (inviteDoc.data()?['status'] ?? '').toString().toLowerCase();
+    if (inviteDoc.exists && inviteStatus == 'pending') {
+      _showActionSnack('Invitation already pending for this student.');
       return;
     }
 
@@ -961,6 +1092,10 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       return;
     }
 
+    if (enteredPhone.isNotEmpty && !GuardianPhone.isValid(enteredPhone)) {
+      _showActionSnack('Enter a valid student phone number.', isError: true);
+      return;
+    }
     setState(() => _isSendingInvite = true);
     try {
       String targetUid = enteredUid;
@@ -984,6 +1119,174 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     }
   }
 
+  DateTime? _asLocalDateTime(dynamic value) {
+    if (value is Timestamp) return value.toDate().toLocal();
+    if (value is DateTime) return value.toLocal();
+    if (value is String) {
+      final parsed = DateTime.tryParse(value.trim());
+      return parsed?.toLocal();
+    }
+    return null;
+  }
+
+  String _normalizeLocationSource(dynamic raw) {
+    return (raw ?? '').toString().trim().toLowerCase();
+  }
+
+  bool _isSatelliteGpsSource(String source) {
+    return source == 'fresh_gps' ||
+        source == 'device_gps' ||
+        source == 'gps' ||
+        source == 'phone_gps_exact' ||
+        source.startsWith('phone_gps');
+  }
+
+  bool _isApproximateLbsSource(String source) {
+    return source == 'lbs_approximate' ||
+        source == 'device_lbs' ||
+        source == 'lbs' ||
+        source == 'cellular' ||
+        source == 'cell';
+  }
+
+  /// Pick the most accurate live child fix.
+  ///
+  /// Priority (Safewalk ESP32 first, per product requirement):
+  /// 1. Fresh device satellite GPS (FRESH_GPS / device_gps)
+  /// 2. Fresh student phone GPS (when sharing enabled)
+  /// 3. Recent device last_known (not LBS)
+  /// 4. Older phone / device coords as last-known
+  /// Never prefer cellular LBS over a real GPS fix — LBS snaps to towers.
+  ({
+    LatLng? coords,
+    String source,
+    DateTime? updatedAt,
+    bool fromStudentPhone,
+  }) _resolveBestChildLocation({
+    required Map<String, dynamic> childData,
+    Map<String, dynamic>? deviceData,
+  }) {
+    final deviceCoords =
+        deviceData == null ? null : _extractDeviceCoordinates(deviceData);
+    final studentCoords = _extractDeviceCoordinates(childData);
+
+    final deviceValid =
+        deviceCoords != null && !_isDefaultManila(deviceCoords);
+    final studentValid =
+        studentCoords != null && !_isDefaultManila(studentCoords);
+
+    final deviceSource = _normalizeLocationSource(
+      deviceData?['locationSource'] ?? deviceData?['gpsSource'],
+    );
+    final studentSource = _normalizeLocationSource(
+      childData['locationSource'] ?? childData['gpsSource'],
+    );
+    final sharingEnabled = childData['locationSharingEnabled'] != false;
+
+    final deviceUpdated = _asLocalDateTime(
+      deviceData?['lastLocationUpdate'] ??
+          deviceData?['lastSeen'] ??
+          deviceData?['updatedAt'],
+    );
+    final studentUpdated = _asLocalDateTime(childData['lastLocationUpdate']);
+
+    bool isFresh(DateTime? ts, {Duration maxAge = const Duration(minutes: 3)}) {
+      if (ts == null) return false;
+      final age = DateTime.now().difference(ts);
+      return !age.isNegative && age <= maxAge;
+    }
+
+    final deviceIsSatellite = deviceValid &&
+        (_isSatelliteGpsSource(deviceSource) ||
+            // Firmware sometimes omits source while still writing a true fix.
+            (deviceSource.isEmpty || deviceSource == 'none') &&
+                deviceUpdated != null);
+    final deviceIsFreshSatellite =
+        deviceIsSatellite && !_isApproximateLbsSource(deviceSource) &&
+            (isFresh(deviceUpdated) ||
+                deviceSource == 'fresh_gps' ||
+                deviceSource == 'device_gps' ||
+                deviceSource == 'gps');
+    final deviceIsLbs =
+        deviceValid && _isApproximateLbsSource(deviceSource);
+
+    final studentIsPhone = studentValid &&
+        sharingEnabled &&
+        (studentSource.startsWith('phone_gps') ||
+            studentSource.isEmpty ||
+            studentSource == 'none');
+    final studentIsFreshPhone =
+        studentIsPhone && isFresh(studentUpdated);
+
+    // 1) Fresh ESP32 / tracker satellite GPS wins.
+    if (deviceIsFreshSatellite && !deviceIsLbs) {
+      return (
+        coords: deviceCoords,
+        source: deviceSource.isEmpty ? 'fresh_gps' : deviceSource,
+        updatedAt: deviceUpdated ?? studentUpdated,
+        fromStudentPhone: false,
+      );
+    }
+
+    // 2) Fresh student phone GPS (only when sharing is on).
+    if (studentIsFreshPhone) {
+      return (
+        coords: studentCoords,
+        source: studentSource.startsWith('phone_gps')
+            ? studentSource
+            : 'phone_gps',
+        updatedAt: studentUpdated ?? deviceUpdated,
+        fromStudentPhone: true,
+      );
+    }
+
+    // 3) Device last_known / unlabeled non-LBS coords.
+    if (deviceValid && !deviceIsLbs) {
+      return (
+        coords: deviceCoords,
+        source: deviceSource.isEmpty ? 'last_known' : deviceSource,
+        updatedAt: deviceUpdated ?? studentUpdated,
+        fromStudentPhone: false,
+      );
+    }
+
+    // 4) Any student phone coords (possibly stale) when sharing on.
+    if (studentValid && sharingEnabled) {
+      return (
+        coords: studentCoords,
+        source: studentSource.isEmpty ? 'phone_gps' : studentSource,
+        updatedAt: studentUpdated ?? deviceUpdated,
+        fromStudentPhone: true,
+      );
+    }
+
+    // 5) LBS only as last resort — label clearly so UI shows outdated/approx.
+    if (deviceValid) {
+      return (
+        coords: deviceCoords,
+        source: deviceSource.isEmpty ? 'lbs_approximate' : deviceSource,
+        updatedAt: deviceUpdated,
+        fromStudentPhone: false,
+      );
+    }
+
+    if (studentValid) {
+      return (
+        coords: studentCoords,
+        source: studentSource.isEmpty ? 'phone_gps' : studentSource,
+        updatedAt: studentUpdated,
+        fromStudentPhone: true,
+      );
+    }
+
+    return (
+      coords: null,
+      source: 'none',
+      updatedAt: null,
+      fromStudentPhone: false,
+    );
+  }
+
   void _applyResolvedChildAndDeviceState({
     required String childUid,
     required Map<String, dynamic> childData,
@@ -995,42 +1298,18 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     final childPhone = (childData['phoneNumber'] ?? '').toString();
     final childDeviceId = (childData['linkedDeviceId'] ?? '').toString().trim();
 
-    final deviceCoords = deviceData != null
-        ? _extractDeviceCoordinates(deviceData)
-        : null;
-    final studentCoords = _extractDeviceCoordinates(childData);
+    final resolved = _resolveBestChildLocation(
+      childData: childData,
+      deviceData: deviceData,
+    );
+    final bestCoords = resolved.coords;
+    final useStudentSource = resolved.fromStudentPhone;
 
-    final deviceValid = deviceCoords != null && !_isDefaultManila(deviceCoords);
-    final studentValid =
-        studentCoords != null && !_isDefaultManila(studentCoords);
-
-    // Prefer the student's phone GPS over LilyGo/tracker coords. Device LBS
-    // often snaps to a cell tower (e.g. police station) and looks "wrong".
-    LatLng? bestCoords;
-    bool useStudentSource = false;
-    final deviceId = (deviceData?['deviceId'] ?? deviceDocId ?? '').toString();
-    final isDemoDevice = deviceId.trim().toLowerCase() == 'safewalk_device_001' ||
-        (deviceData?['deviceName'] ?? '')
-            .toString()
-            .toLowerCase()
-            .contains('lilygo tracker 001');
-    if (studentValid) {
-      bestCoords = studentCoords;
-      useStudentSource = true;
-    } else if (deviceValid && !isDemoDevice) {
-      bestCoords = deviceCoords;
-    } else if (deviceValid) {
-      bestCoords = deviceCoords;
-    } else {
-      bestCoords = studentCoords ?? deviceCoords;
-      useStudentSource = studentCoords != null;
-    }
-
-    final prevCoords = _childDeviceCoordinates;
     setState(() {
       _childUid = childUid;
       _childName = childName;
       _childPhone = childPhone;
+      _childLocationSource = resolved.source;
 
       if (deviceData != null) {
         _deviceId = (deviceData['deviceId'] ?? deviceDocId ?? childDeviceId)
@@ -1051,29 +1330,93 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       }
 
       _childDeviceCoordinates = bestCoords;
+      _childGpsAvailable = bestCoords != null && !_isDefaultManila(bestCoords);
       if (bestCoords != null && !_isDefaultManila(bestCoords)) {
-        _deviceLocation = _formatCoordinateValue(bestCoords);
+        final src = resolved.source.toUpperCase();
+        _deviceLocation =
+            '${_formatCoordinateValue(bestCoords)} · $src';
       } else if (useStudentSource || deviceData == null) {
         final userLocField =
             childData['location'] ?? childData['currentLocation'];
-        _deviceLocation = userLocField is GeoPoint
-            ? '${userLocField.latitude.toStringAsFixed(6)}, ${userLocField.longitude.toStringAsFixed(6)}'
-            : (childData['locationText'] ?? userLocField ?? 'Unknown')
-                  .toString();
+        if (userLocField is GeoPoint) {
+          _deviceLocation =
+              '${userLocField.latitude.toStringAsFixed(6)}, ${userLocField.longitude.toStringAsFixed(6)}';
+        } else {
+          final raw = (childData['locationText'] ?? userLocField ?? '')
+              .toString();
+          _deviceLocation =
+              _isPlaceholderLocationText(raw) ? 'No GPS yet' : raw;
+        }
       } else {
         final locationField = deviceData['location'];
-        _deviceLocation = locationField is GeoPoint
-            ? '${locationField.latitude.toStringAsFixed(6)}, ${locationField.longitude.toStringAsFixed(6)}'
-            : (deviceData['locationText'] ?? locationField ?? 'Unknown')
-                  .toString();
+        if (locationField is GeoPoint) {
+          _deviceLocation =
+              '${locationField.latitude.toStringAsFixed(6)}, ${locationField.longitude.toStringAsFixed(6)}';
+        } else {
+          final raw =
+              (deviceData['locationText'] ?? locationField ?? '').toString();
+          // Never surface "Location removed" as the live device place label.
+          _deviceLocation =
+              _isPlaceholderLocationText(raw) ? 'No GPS yet' : raw;
+        }
+      }
+
+      // Timestamp must match the source we actually plotted.
+      final lastUpdateDt = resolved.updatedAt;
+      _childLastLocationUpdate = lastUpdateDt;
+
+      // When device only has tower LBS (or cleared placeholder), auto-pin this
+      // parent's phone GPS once per session so the map isn't kilometers off.
+      _maybeAutoPinLbsWithPhoneGps(deviceData);
+
+      // Heal device docs stuck on "Location removed" once we have a real fix.
+      if (bestCoords != null &&
+          deviceDocId != null &&
+          deviceDocId.trim().isNotEmpty &&
+          deviceData != null &&
+          (_isPlaceholderLocationText(
+                (deviceData['location'] ?? '').toString(),
+              ) ||
+              deviceData['locationCleared'] == true)) {
+        final id = deviceDocId.trim();
+        unawaited(
+          _firestore.collection('devices').doc(id).set({
+            'location': _formatCoordinateValue(bestCoords),
+            'locationText': _formatCoordinateValue(bestCoords),
+            'latitude': bestCoords.latitude,
+            'longitude': bestCoords.longitude,
+            'coordinates': GeoPoint(
+              bestCoords.latitude,
+              bestCoords.longitude,
+            ),
+            'locationCleared': false,
+            'updatedAt': FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true)),
+        );
+      }
+
+      if (lastUpdateDt != null) {
+        final ageSec = DateTime.now()
+            .difference(lastUpdateDt)
+            .inSeconds
+            .clamp(0, 86400);
+        _childLocationAgeLabel = ageSec < 60
+            ? 'Updated ${ageSec}s ago'
+            : 'Updated ${(ageSec / 60).floor()}m ago';
+      } else {
+        _childLocationAgeLabel = bestCoords == null ? 'No live fix yet' : '';
+      }
+      final sharing = childData['locationSharingEnabled'];
+      _childLocationSharingEnabled = sharing != false;
+      if (sharing == false && useStudentSource) {
+        _childLocationAgeLabel = 'Location sharing off';
+      }
+      if (_isApproximateLbsSource(resolved.source)) {
+        _childLocationAgeLabel = _childLocationAgeLabel.isEmpty
+            ? 'Approximate (cell tower)'
+            : '$_childLocationAgeLabel · approx';
       }
     });
-
-    if (_childDeviceCoordinates != null &&
-        (prevCoords == null ||
-            !_isSamePoint(prevCoords, _childDeviceCoordinates!))) {
-      _focusParentMapOnPoint(_childDeviceCoordinates!, zoom: 18);
-    }
   }
 
   void _subscribeToChildRealtimeLocation({
@@ -1085,33 +1428,36 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     _childUserStreamSub?.cancel();
     _childDeviceStreamSub?.cancel();
 
-    _childUserStreamSub = _firestore
-        .collection('users')
-        .doc(childUid)
-        .snapshots()
-        .listen((docSnap) {
-          if (!docSnap.exists || docSnap.data() == null) return;
-          _latestChildDocData = docSnap.data()!;
-          final updatedDevId = (_latestChildDocData['linkedDeviceId'] ?? '')
-              .toString()
-              .trim();
-          _applyResolvedChildAndDeviceState(
-            childUid: childUid,
-            childData: _latestChildDocData,
-            deviceData: _latestDeviceDocData.isEmpty
-                ? null
-                : _latestDeviceDocData,
-          );
-          if (updatedDevId.isNotEmpty && updatedDevId != childDeviceId) {
-            _subscribeToChildRealtimeLocation(
+    // Parent-only device profiles have no users/{uid} document.
+    if (!childUid.startsWith('device:')) {
+      _childUserStreamSub = _firestore
+          .collection('users')
+          .doc(childUid)
+          .snapshots()
+          .listen((docSnap) {
+            if (!docSnap.exists || docSnap.data() == null) return;
+            _latestChildDocData = docSnap.data()!;
+            final updatedDevId = (_latestChildDocData['linkedDeviceId'] ?? '')
+                .toString()
+                .trim();
+            _applyResolvedChildAndDeviceState(
               childUid: childUid,
-              childDeviceId: updatedDevId,
-              rawPhone: rawPhone,
+              childData: _latestChildDocData,
+              deviceData: _latestDeviceDocData.isEmpty
+                  ? null
+                  : _latestDeviceDocData,
             );
-          }
-        }, onError: (e) {
-          debugPrint('Parent child user stream error: $e');
-        });
+            if (updatedDevId.isNotEmpty && updatedDevId != childDeviceId) {
+              _subscribeToChildRealtimeLocation(
+                childUid: childUid,
+                childDeviceId: updatedDevId,
+                rawPhone: rawPhone,
+              );
+            }
+          }, onError: (e) {
+            debugPrint('Parent child user stream error: $e');
+          });
+    }
 
     final resolvedDocId = (directDeviceDocId != null && directDeviceDocId.isNotEmpty)
         ? directDeviceDocId
@@ -1215,21 +1561,21 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       return (id: snap.docs.first.id, data: snap.docs.first.data());
     }
 
-    bool isDemoDevice(String id, [Map<String, dynamic>? data]) {
-      final cleaned = id.trim().toLowerCase();
-      final name = (data?['deviceName'] ?? '').toString().toLowerCase();
-      return cleaned == 'safewalk_device_001' ||
-          name.contains('lilygo tracker 001');
+    bool isInactive(Map<String, dynamic>? data) {
+      if (data == null) return false;
+      final status = (data['status'] ?? 'active').toString().toLowerCase();
+      return status == 'inactive' ||
+          status == 'deleted' ||
+          data['isActive'] == false;
     }
 
-    if (childDeviceId.isNotEmpty &&
-        childDeviceId.trim().toLowerCase() != 'safewalk_device_001') {
+    if (childDeviceId.isNotEmpty) {
       final byField = await firstOf(
         _firestore
             .collection('devices')
             .where('deviceId', isEqualTo: childDeviceId),
       );
-      if (byField != null && !isDemoDevice(byField.id, byField.data)) {
+      if (byField != null && !isInactive(byField.data)) {
         return byField;
       }
       final direct = await _firestore
@@ -1238,7 +1584,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           .get();
       if (direct.exists &&
           direct.data() != null &&
-          !isDemoDevice(direct.id, direct.data())) {
+          !isInactive(direct.data())) {
         return (id: direct.id, data: direct.data()!);
       }
     }
@@ -1249,7 +1595,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             .collection('devices')
             .where('studentUid', isEqualTo: childUid),
       );
-      if (byStudent != null && !isDemoDevice(byStudent.id, byStudent.data)) {
+      if (byStudent != null && !isInactive(byStudent.data)) {
         return byStudent;
       }
     }
@@ -1278,6 +1624,54 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   }
 
   Future<void> _loadChildData(String childUid) async {
+    // Parent-only mode: `device:<deviceId>` profiles have no student login.
+    if (childUid.startsWith('device:')) {
+      final deviceId = childUid.substring('device:'.length).trim();
+      final assignmentId = '${_parentUid}_$deviceId';
+      final assignment =
+          await _firestore.collection('parent_device_assignments').doc(assignmentId).get();
+      final assignData = assignment.data() ?? <String, dynamic>{};
+      final childName =
+          (assignData['childName'] ?? assignData['studentName'] ?? 'Child')
+              .toString();
+      final resolvedDevice = await _findChildDevice(
+        childUid: '',
+        childDeviceId: deviceId,
+        rawPhone: '',
+      );
+      Map<String, dynamic>? resolvedDeviceData;
+      String? resolvedDeviceDocId;
+      if (resolvedDevice != null) {
+        resolvedDeviceData = resolvedDevice.data;
+        resolvedDeviceDocId = resolvedDevice.id;
+        _latestDeviceDocData = resolvedDeviceData;
+      } else {
+        _latestDeviceDocData = const {};
+      }
+      _latestChildDocData = {
+        'fullName': childName,
+        'linkedDeviceId': deviceId,
+        'locationSharingEnabled': true,
+      };
+      if (!mounted) return;
+      setState(() {
+        _childSessionActive = false;
+      });
+      _applyResolvedChildAndDeviceState(
+        childUid: childUid,
+        childData: _latestChildDocData,
+        deviceData: resolvedDeviceData,
+        deviceDocId: resolvedDeviceDocId,
+      );
+      _subscribeToChildRealtimeLocation(
+        childUid: childUid,
+        childDeviceId: deviceId,
+        rawPhone: '',
+        directDeviceDocId: resolvedDeviceDocId,
+      );
+      return;
+    }
+
     final childDoc = await _firestore.collection('users').doc(childUid).get();
     final childData = childDoc.data() ?? <String, dynamic>{};
     _latestChildDocData = childData;
@@ -1374,21 +1768,64 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       _showActionSnack('Please login again.', isError: true);
       return;
     }
+    if (!GuardianPhone.isValid(phoneNumber)) {
+      _showActionSnack('Enter a valid phone number.', isError: true);
+      return;
+    }
     try {
+      final normalized = GuardianPhone.normalize(phoneNumber.trim());
       await _firestore.collection('users').doc(uid).set({
         'fullName': fullName.trim(),
-        'phoneNumber': phoneNumber.trim(),
+        'phoneNumber': normalized,
         'avatarMood': avatarMood,
       }, SetOptions(merge: true));
       if (!mounted) return;
       setState(() {
         _parentName = fullName.trim();
-        _parentPhone = phoneNumber.trim();
+        _parentPhone = normalized;
         _avatarMood = avatarMood;
       });
       _showActionSnack('Profile updated.');
     } catch (e) {
       _showActionSnack('Failed to update profile: $e', isError: true);
+    }
+  }
+
+  Future<void> _unlinkStudent(String studentUid) async {
+    final parentUid = FirebaseAuth.instance.currentUser?.uid;
+    if (parentUid == null) {
+      _showActionSnack('Please login again.', isError: true);
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Unlink Student'),
+        content: const Text(
+          'Remove this parent–student link? You will stop receiving their alerts until you invite again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Unlink'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await _relationshipService.unlinkParentStudent(
+        parentUid: parentUid,
+        studentUid: studentUid,
+      );
+      await _loadDashboard();
+      _showActionSnack('Student unlinked.');
+    } catch (e) {
+      _showActionSnack('Failed to unlink: $e', isError: true);
     }
   }
 
@@ -1434,6 +1871,11 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           _deviceLocation = 'Unknown';
           _deviceStatus = 'offline';
           _childDeviceCoordinates = null;
+          _childLastLocationUpdate = null;
+          _childLocationSharingEnabled = true;
+          _childGpsAvailable = false;
+          _childLocationAgeLabel = '';
+          _childLocationSource = 'none';
         });
       }
       _showActionSnack('Settings saved.');
@@ -1462,7 +1904,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           expand: false,
           builder: (ctx2, scrollController) {
             return Container(
-              decoration: const BoxDecoration(
+              decoration: BoxDecoration(
                 color: AppColors.offWhite,
                 borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
               ),
@@ -1470,7 +1912,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                 children: [
                   Container(
                     height: 1,
-                    decoration: const BoxDecoration(
+                    decoration: BoxDecoration(
                       gradient: LinearGradient(
                         colors: [
                           Colors.transparent,
@@ -1480,7 +1922,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                       ),
                     ),
                   ),
-                  const SizedBox(height: 14),
+                  SizedBox(height: 14),
                   Container(
                     width: 36,
                     height: 4,
@@ -1562,13 +2004,31 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                       separatorBuilder: (_, __) => const SizedBox(height: 10),
                       itemBuilder: (context, i) {
                         final student = _linkedStudents[i];
-                        return _StudentStatusCard(
-                          student: student,
-                          isSelected: student.uid == _childUid,
-                          onTap: () {
-                            Navigator.pop(ctx);
-                            _switchActiveChild(student.uid);
-                          },
+                        return Column(
+                          children: [
+                            _StudentStatusCard(
+                              student: student,
+                              isSelected: student.uid == _childUid,
+                              onTap: () {
+                                Navigator.pop(ctx);
+                                _switchActiveChild(student.uid);
+                              },
+                            ),
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: TextButton.icon(
+                                onPressed: () async {
+                                  Navigator.pop(ctx);
+                                  await _unlinkStudent(student.uid);
+                                },
+                                icon: const Icon(Icons.link_off, size: 16),
+                                label: const Text(
+                                  'Unlink',
+                                  style: TextStyle(fontFamily: _bf),
+                                ),
+                              ),
+                            ),
+                          ],
                         );
                       },
                     ),
@@ -1591,6 +2051,8 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         _InfoRow('Device Name', _deviceName),
         _InfoRow('Device ID', _deviceId),
         _InfoRow('Location', _deviceLocation),
+        if (_childLocationAgeLabel.isNotEmpty)
+          _InfoRow('Live GPS', _childLocationAgeLabel),
         _InfoRow('Status', _deviceStatus.toUpperCase()),
       ],
       actionLabel: 'REFRESH',
@@ -1615,7 +2077,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       isScrollControlled: true,
       builder: (ctx) {
         return Container(
-          decoration: const BoxDecoration(
+          decoration: BoxDecoration(
             color: AppColors.offWhite,
             borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
           ),
@@ -1624,7 +2086,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             children: [
               Container(
                 height: 1,
-                decoration: const BoxDecoration(
+                decoration: BoxDecoration(
                   gradient: LinearGradient(
                     colors: [
                       Colors.transparent,
@@ -1634,7 +2096,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                   ),
                 ),
               ),
-              const SizedBox(height: 14),
+              SizedBox(height: 14),
               Container(
                 width: 36,
                 height: 4,
@@ -1666,7 +2128,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                           children: [
                             Text(
                               subtitle,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontFamily: _bf,
                                 fontSize: 9,
                                 letterSpacing: 4,
@@ -1693,13 +2155,13 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                     const SizedBox(height: 20),
                     Container(
                       height: 1,
-                      decoration: const BoxDecoration(
+                      decoration: BoxDecoration(
                         gradient: LinearGradient(
                           colors: [AppColors.gold, Colors.transparent],
                         ),
                       ),
                     ),
-                    const SizedBox(height: 16),
+                    SizedBox(height: 16),
                     ...rows.map(
                       (row) => Padding(
                         padding: const EdgeInsets.only(bottom: 10),
@@ -1745,7 +2207,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                         ),
                       ),
                     ),
-                    const SizedBox(height: 8),
+                    SizedBox(height: 8),
                     if (actionLabel != null && onAction != null)
                       SizedBox(
                         width: double.infinity,
@@ -1766,7 +2228,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                               ),
                               child: Text(
                                 actionLabel,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontFamily: _bf,
                                   color: AppColors.white,
                                   letterSpacing: 4,
@@ -1778,7 +2240,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                           ),
                         ),
                       ),
-                    const SizedBox(height: 12),
+                    SizedBox(height: 12),
                     Center(
                       child: GestureDetector(
                         onTap: () => Navigator.pop(ctx),
@@ -1831,10 +2293,6 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     final docStudentUid = (data['studentUid'] ?? '').toString().trim();
     final docDeviceId = (data['deviceId'] ?? '').toString().trim();
     final docParentUid = (data['parentUid'] ?? '').toString().trim();
-    final triggeredBy = (data['triggeredBy'] ?? '')
-        .toString()
-        .trim()
-        .toLowerCase();
 
     final linkedUids = <String>{
       for (final student in _linkedStudents)
@@ -1844,44 +2302,31 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     final linkedDevices = <String>{
       for (final student in _linkedStudents)
         if (student.deviceId.trim().isNotEmpty &&
-            student.deviceId.trim() != 'Not linked')
+            !RelationshipService.isDemoOrPlaceholderDevice(student.deviceId))
           student.deviceId.trim(),
     };
     final activeDevice = _deviceId.trim();
-    if (activeDevice.isNotEmpty &&
-        activeDevice != 'Not linked' &&
-        !activeDevice.startsWith('Student Device') &&
-        !activeDevice.startsWith('Device GPS')) {
+    if (!RelationshipService.isDemoOrPlaceholderDevice(activeDevice)) {
       linkedDevices.add(activeDevice);
     }
 
+    // Match only accepted linked children / their devices / this parent as
+    // recipient — never fan shared demo / IoT alerts to every parent.
     if (parentUid.isNotEmpty &&
         (docParentUid == parentUid ||
             _recipientUidsOf(data).contains(parentUid))) {
       return true;
     }
-    if (docUid.isNotEmpty &&
-        (linkedUids.contains(docUid) || linkedDevices.contains(docUid))) {
+    if (docUid.isNotEmpty && linkedUids.contains(docUid)) {
       return true;
     }
-    if (docStudentUid.isNotEmpty &&
-        (linkedUids.contains(docStudentUid) ||
-            linkedDevices.contains(docStudentUid))) {
+    if (docStudentUid.isNotEmpty && linkedUids.contains(docStudentUid)) {
       return true;
     }
-    if (docDeviceId.isNotEmpty &&
-        (linkedDevices.contains(docDeviceId) ||
-            linkedUids.contains(docDeviceId))) {
+    if (docDeviceId.isNotEmpty && linkedDevices.contains(docDeviceId)) {
       return true;
     }
-
-    const hardwareId = 'safewalk_device_001';
-    final isHardwareAlert =
-        docDeviceId == hardwareId ||
-        docUid == hardwareId ||
-        docStudentUid == hardwareId ||
-        triggeredBy == 'iot_device';
-    return isHardwareAlert && linkedUids.isNotEmpty;
+    return false;
   }
 
   Set<String> _recipientUidsOf(Map<String, dynamic> data) {
@@ -1890,51 +2335,12 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     return raw.map((value) => value.toString()).toSet();
   }
 
-  Widget _buildGuardianManagement() {
-    final students = _linkedStudents.where((student) => student.uid.trim().isNotEmpty).toList();
-    if (students.isEmpty) {
-      return const GuardianContactsPanel(studentUid: '');
-    }
-    final selected = students.any((student) => student.uid == _childUid)
-        ? _childUid
-        : students.first.uid;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (students.length > 1) ...[
-          DropdownButtonFormField<String>(
-            key: ValueKey<String>(selected),
-            initialValue: selected,
-            decoration: const InputDecoration(
-              labelText: 'Student',
-              labelStyle: TextStyle(fontFamily: _bf),
-            ),
-            items: students
-                .map(
-                  (student) => DropdownMenuItem<String>(
-                    value: student.uid,
-                    child: Text(
-                      student.name.trim().isEmpty ? student.uid : student.name,
-                      style: const TextStyle(fontFamily: _bf),
-                    ),
-                  ),
-                )
-                .toList(),
-            onChanged: (value) {
-              if (value == null) return;
-              _switchActiveChild(value);
-            },
-          ),
-          const SizedBox(height: 12),
-        ],
-        GuardianContactsPanel(studentUid: selected),
-      ],
-    );
-  }
-
   Future<void> _showAlertHistorySheet() async {
     if (_linkedStudents.isEmpty) {
-      _showActionSnack('No linked student account found.', isError: true);
+      _showActionSnack(
+        'No devices yet. Add a Safewalk device in the Devices tab.',
+        isError: true,
+      );
       return;
     }
     final parentUidForAlerts = _parentUid.isEmpty
@@ -1957,7 +2363,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           expand: false,
           builder: (ctx2, scrollController) {
             return Container(
-              decoration: const BoxDecoration(
+              decoration: BoxDecoration(
                 color: AppColors.offWhite,
                 borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
               ),
@@ -1965,7 +2371,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                 children: [
                   Container(
                     height: 1,
-                    decoration: const BoxDecoration(
+                    decoration: BoxDecoration(
                       gradient: LinearGradient(
                         colors: [
                           Colors.transparent,
@@ -1975,7 +2381,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                       ),
                     ),
                   ),
-                  const SizedBox(height: 14),
+                  SizedBox(height: 14),
                   Container(
                     width: 36,
                     height: 4,
@@ -2101,7 +2507,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                   size: 48,
                                   color: AppColors.gold.withValues(alpha: 0.4),
                                 ),
-                                const SizedBox(height: 10),
+                                SizedBox(height: 10),
                                 Text(
                                   'No alerts found.',
                                   style: TextStyle(
@@ -2120,7 +2526,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                           padding: const EdgeInsets.fromLTRB(20, 6, 20, 32),
                           itemCount: docs.length,
                           separatorBuilder: (_, __) =>
-                              const SizedBox(height: 10),
+                              SizedBox(height: 10),
                           itemBuilder: (context, i) {
                             final data = docs[i].data();
                             final status = (data['status'] ?? 'unknown')
@@ -2188,7 +2594,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                       Expanded(
                                         child: Text(
                                           message,
-                                          style: const TextStyle(
+                                          style: TextStyle(
                                             fontFamily: _bf,
                                             fontWeight: FontWeight.w600,
                                             fontSize: 13,
@@ -2198,7 +2604,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                       ),
                                     ],
                                   ),
-                                  const SizedBox(height: 8),
+                                  SizedBox(height: 8),
                                   Text(
                                     'Child: $childName',
                                     style: TextStyle(
@@ -2210,7 +2616,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                     ),
                                   ),
                                   if (locationText.isNotEmpty) ...[
-                                    const SizedBox(height: 4),
+                                    SizedBox(height: 4),
                                     Text(
                                       status.toLowerCase() == 'resolved'
                                           ? 'SOS Location: Removed'
@@ -2231,7 +2637,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                         label: status.toUpperCase(),
                                         isActive: isActive,
                                       ),
-                                      const Spacer(),
+                                      Spacer(),
                                       Text(
                                         _formatTimestamp(timestamp),
                                         style: TextStyle(
@@ -2402,7 +2808,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                   bottom: MediaQuery.of(context).viewInsets.bottom,
                 ),
                 child: Container(
-                  decoration: const BoxDecoration(
+                  decoration: BoxDecoration(
                     color: AppColors.offWhite,
                     borderRadius: BorderRadius.vertical(
                       top: Radius.circular(28),
@@ -2414,7 +2820,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                       children: [
                         Container(
                           height: 1,
-                          decoration: const BoxDecoration(
+                          decoration: BoxDecoration(
                             gradient: LinearGradient(
                               colors: [
                                 Colors.transparent,
@@ -2424,7 +2830,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                             ),
                           ),
                         ),
-                        const SizedBox(height: 14),
+                        SizedBox(height: 14),
                         Container(
                           width: 36,
                           height: 4,
@@ -2475,7 +2881,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                               Center(
                                 child: _RobotAvatar(mood: localMood, size: 84),
                               ),
-                              const SizedBox(height: 16),
+                              SizedBox(height: 16),
                               Row(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: ['happy', 'angry', 'heart_eyes'].map((
@@ -2494,7 +2900,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                   );
                                 }).toList(),
                               ),
-                              const SizedBox(height: 8),
+                              SizedBox(height: 8),
                               Center(
                                 child: Text(
                                   'PARENT / GUARDIAN',
@@ -2507,10 +2913,10 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                   ),
                                 ),
                               ),
-                              const SizedBox(height: 28),
+                              SizedBox(height: 28),
                               Container(
                                 height: 1,
-                                decoration: const BoxDecoration(
+                                decoration: BoxDecoration(
                                   gradient: LinearGradient(
                                     colors: [
                                       AppColors.gold,
@@ -2519,7 +2925,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                   ),
                                 ),
                               ),
-                              const SizedBox(height: 24),
+                              SizedBox(height: 24),
 
                               // Email read-only
                               Container(
@@ -2552,7 +2958,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                         fontWeight: FontWeight.w300,
                                       ),
                                     ),
-                                    const SizedBox(height: 5),
+                                    SizedBox(height: 5),
                                     Text(
                                       _parentEmail.isEmpty
                                           ? 'Not set'
@@ -2565,7 +2971,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                         fontWeight: FontWeight.w300,
                                       ),
                                     ),
-                                    const SizedBox(height: 2),
+                                    SizedBox(height: 2),
                                     Text(
                                       'Read-only · Contact admin to change',
                                       style: TextStyle(
@@ -2629,7 +3035,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                         ),
                                       ),
                                       child: isSaving
-                                          ? const SizedBox(
+                                          ? SizedBox(
                                               width: 18,
                                               height: 18,
                                               child: CircularProgressIndicator(
@@ -2651,7 +3057,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                   ),
                                 ),
                               ),
-                              const SizedBox(height: 14),
+                              SizedBox(height: 14),
                               Center(
                                 child: GestureDetector(
                                   onTap: () => Navigator.pop(sheetCtx),
@@ -2687,7 +3093,12 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
 
 
   Future<void> _onBottomNavTap(int index) async {
+    final previous = _selectedNavIndex;
     setState(() => _selectedNavIndex = index);
+    // After adding/removing devices, refresh the device-only child list.
+    if (index == 0 && previous == 1) {
+      await _loadDashboard();
+    }
   }
 
   Future<void> _confirmLogout() async {
@@ -2704,7 +3115,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             ),
             TextButton(
               onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Yes'),
+              child: Text('Yes'),
             ),
           ],
         );
@@ -2728,55 +3139,29 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   }
 
   Future<void> _changeRoleToStudent() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          backgroundColor: AppColors.white,
-          title: const Text('Change Role to Student'),
-          content: const Text(
-            'Are you sure you want to change your account role to Student? This will unlink you from all current student accounts. You will be logged out to apply changes.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancel'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Yes'),
-            ),
-          ],
-        );
-      },
+    _showActionSnack(
+      'Student accounts are discontinued. Manage children from the Devices tab.',
+      isError: true,
     );
-
-    if (confirmed != true) return;
-    try {
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid != null) {
-        await _firestore.collection('users').doc(uid).update({
-          'role': 'student',
-        });
-        await _firestore.collection('user_settings').doc(uid).delete();
-      }
-      await _logout();
-    } catch (e) {
-      _showActionSnack('Failed to change role: $e', isError: true);
-    }
   }
 
   // ─── BUILD ─────────────────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
-    if (_isLoading) {
-      return const Scaffold(
-        backgroundColor: AppColors.offWhite,
-        body: Center(child: CircularProgressIndicator(color: AppColors.gold)),
-      );
-    }
-    return Scaffold(
+    return AnimatedBuilder(
+      animation: themeController,
+      builder: (context, _) {
+        AppColors.syncFromController(themeController);
+        if (_isLoading) {
+          return Scaffold(
+            backgroundColor: AppColors.offWhite,
+            body: Center(
+              child: CircularProgressIndicator(color: AppColors.gold),
+            ),
+          );
+        }
+        return Scaffold(
       backgroundColor: AppColors.offWhite,
       body: Stack(
         children: [
@@ -2819,28 +3204,115 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
               ),
             ),
           ),
-          SafeArea(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
-              child: _buildCurrentTabContent(),
+          // Must be Positioned.fill — a bare SafeArea in Stack shrink-wraps
+          // and History/Devices collapse to 0 height (blank page).
+          Positioned.fill(
+            child: SafeArea(
+              child: _selectedNavIndex == 1
+                  ? _buildDevicesTab()
+                  : _selectedNavIndex == 2
+                      ? _buildHistoryTab()
+                      : SingleChildScrollView(
+                          padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+                          child: _buildCurrentTabContent(),
+                        ),
+            ),
+          ),
+          Positioned(
+            top: 8,
+            right: 8,
+            child: SafeArea(
+              child: ThemeToggleButton(controller: themeController),
             ),
           ),
         ],
       ),
       bottomNavigationBar: _buildBottomNav(),
     );
+      },
+    );
+  }
+
+  Widget _buildHistoryTab() {
+    return LocationHistoryPage(
+      embedded: true,
+      parentUid: _parentUid.isEmpty
+          ? (FirebaseAuth.instance.currentUser?.uid ?? '')
+          : _parentUid,
+    );
   }
 
   Widget _buildCurrentTabContent() {
     switch (_selectedNavIndex) {
-      case 1:
+      case 3:
         return _buildAlertsTab();
-      case 2:
+      case 4:
         return _buildProfileTab();
       case 0:
       default:
         return _buildChildTab();
     }
+  }
+
+  Widget _buildDevicesTab() {
+    return MyDevicesPage(
+      embedded: true,
+      parentUid: _parentUid.isEmpty
+          ? (FirebaseAuth.instance.currentUser?.uid ?? '')
+          : _parentUid,
+      parentName: _parentName,
+      parentPhone: _parentPhone,
+      parentEmail: _parentEmail,
+      linkedStudents: _linkedStudents
+          .map(
+            (s) => LinkedChildOption(
+              uid: s.uid,
+              name: s.name,
+              phone: s.phone,
+            ),
+          )
+          .toList(),
+      onTrackChild: (studentUid) async {
+        await _switchActiveChild(studentUid);
+        if (!mounted) return;
+        setState(() => _selectedNavIndex = 0);
+      },
+      onTrackDevice: (device) async {
+        final key = device.studentUid.trim().isNotEmpty
+            ? device.studentUid.trim()
+            : 'device:${device.deviceId}';
+        final exists = _linkedStudents.any((s) => s.uid == key);
+        if (!exists) {
+          setState(() {
+            _linkedStudents = [
+              ..._linkedStudents,
+              _LinkedStudent(
+                uid: key,
+                name: device.studentName,
+                phone: '',
+                deviceId: device.deviceId,
+              ),
+            ];
+          });
+        }
+        await _switchActiveChild(key);
+        if (!mounted) return;
+        setState(() => _selectedNavIndex = 0);
+      },
+      onOpenHistory: (device) async {
+        if (!mounted) return;
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => LocationHistoryPage(
+              parentUid: _parentUid.isEmpty
+                  ? (FirebaseAuth.instance.currentUser?.uid ?? '')
+                  : _parentUid,
+              initialDevice: device,
+            ),
+          ),
+        );
+      },
+    );
   }
 
   Widget _buildChildTab() {
@@ -2856,23 +3328,23 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _buildHeroCard(),
-        const SizedBox(height: 18),
-        _buildSectionLabel('CHILD LOCATION'),
+        SizedBox(height: 18),
+        _buildSectionLabel('LIVE TRACKING'),
         if (_linkedStudents.length > 1) ...[
-          const SizedBox(height: 10),
+          SizedBox(height: 10),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(
               children: _linkedStudents.map((student) {
                 final selected = student.uid == _childUid;
-                final shortUid = student.uid.length > 6
-                    ? student.uid.substring(0, 6)
-                    : student.uid;
+                final shortId = student.deviceId.length > 8
+                    ? student.deviceId.substring(0, 8)
+                    : student.deviceId;
                 return Padding(
                   padding: const EdgeInsets.only(right: 8),
                   child: ChoiceChip(
                     label: Text(
-                      '${student.name} - $shortUid',
+                      '${student.name} · $shortId',
                       style: TextStyle(
                         fontFamily: _bf,
                         fontSize: 10,
@@ -2898,6 +3370,31 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           ),
         ],
         const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                _liveTrackingEnabled
+                    ? 'Parent GPS + child GPS · live distance'
+                    : 'Live tracking paused',
+                style: TextStyle(
+                  fontFamily: _bf,
+                  fontSize: 11,
+                  color: AppColors.textSub,
+                ),
+              ),
+            ),
+            Switch.adaptive(
+              value: _liveTrackingEnabled,
+              activeThumbColor: AppColors.gold,
+              activeTrackColor: AppColors.greenMid,
+              onChanged: (value) {
+                setState(() => _liveTrackingEnabled = value);
+              },
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
         _buildChildMapCard(),
         const SizedBox(height: 16),
         _buildSectionLabel('SOS LOCATION'),
@@ -2960,9 +3457,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                   if (docs.isNotEmpty) {
                     final latest = docs.first.data();
                     latestAlertId = docs.first.id;
-                    final latestSosCoordinate = _extractAlertCoordinates(
-                      latest,
-                    );
+                    final latestSosCoordinate = _resolveSosMapPoint(latest);
                     sosSender = _resolveStudentNameFromAlert(
                       latest,
                       linkedNameByUid: linkedNameByUid,
@@ -2983,20 +3478,22 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                         latestStatus == 'false_alarm' ||
                         latestStatus == 'cancelled_false_trigger';
 
+                    String sosLocOrFallback(String emptyLabel) {
+                      if (latestSosCoordinate != null) {
+                        return _formatCoordinateValue(latestSosCoordinate);
+                      }
+                      if (_isPlaceholderLocationText(fallbackLocation)) {
+                        return emptyLabel;
+                      }
+                      return fallbackLocation;
+                    }
+
                     if (isActive) {
                       sosStatus = 'ACTIVE';
-                      sosLocation = latestSosCoordinate != null
-                          ? _formatCoordinateValue(latestSosCoordinate)
-                          : fallbackLocation.isEmpty
-                          ? 'No SOS location yet'
-                          : fallbackLocation;
+                      sosLocation = sosLocOrFallback('No SOS location yet');
                     } else if (isAck) {
                       sosStatus = 'ACKNOWLEDGED';
-                      sosLocation = latestSosCoordinate != null
-                          ? _formatCoordinateValue(latestSosCoordinate)
-                          : fallbackLocation.isEmpty
-                          ? 'Tracking child...'
-                          : fallbackLocation;
+                      sosLocation = sosLocOrFallback('Tracking child...');
                     } else if (latestStatus == 'not_resolved') {
                       sosStatus = 'NOT RESOLVED';
                       sosLocation = latestSosCoordinate != null
@@ -3124,8 +3621,9 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 30),
           child: Text(
-            'No linked student account found.',
+            'No devices yet. Add a Safewalk device in the Devices tab.',
             style: const TextStyle(fontFamily: _bf),
+            textAlign: TextAlign.center,
           ),
         ),
       );
@@ -3192,7 +3690,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                     size: 48,
                     color: AppColors.gold.withValues(alpha: 0.4),
                   ),
-                  const SizedBox(height: 10),
+                  SizedBox(height: 10),
                   Text(
                     'No alerts found.',
                     style: TextStyle(
@@ -3212,7 +3710,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           physics: const NeverScrollableScrollPhysics(),
           padding: const EdgeInsets.fromLTRB(0, 6, 0, 20),
           itemCount: docs.length,
-          separatorBuilder: (_, __) => const SizedBox(height: 10),
+          separatorBuilder: (_, __) => SizedBox(height: 10),
           itemBuilder: (context, i) {
             final data = docs[i].data();
             final status = (data['status'] ?? 'unknown').toString();
@@ -3272,7 +3770,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                       Expanded(
                         child: Text(
                           message,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontFamily: _bf,
                             fontWeight: FontWeight.w600,
                             fontSize: 13,
@@ -3282,7 +3780,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 8),
+                  SizedBox(height: 8),
                   Text(
                     'Child: $childName',
                     style: TextStyle(
@@ -3294,7 +3792,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                     ),
                   ),
                   if (locationText.isNotEmpty) ...[
-                    const SizedBox(height: 4),
+                    SizedBox(height: 4),
                     Text(
                       status.toLowerCase() == 'resolved'
                           ? 'SOS Location: Removed'
@@ -3315,7 +3813,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                         label: status.toUpperCase(),
                         isActive: isActive,
                       ),
-                      const Spacer(),
+                      Spacer(),
                       Text(
                         _formatTimestamp(timestamp),
                         style: TextStyle(
@@ -3493,7 +3991,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         final latestSosAlertId = sosDocs.isNotEmpty ? sosDocs.first.id : '';
         final latestSosPoint = latestSosData == null
             ? null
-            : _extractAlertCoordinates(latestSosData);
+            : _resolveSosMapPoint(latestSosData);
         final latestSosSender = latestSosData == null
             ? _childName
             : _resolveStudentNameFromAlert(
@@ -3506,11 +4004,13 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         final latestSosStatus = (latestSosData?['status'] ?? '')
             .toString()
             .toLowerCase();
+        final rawSosLoc =
+            (latestSosData?['location'] ?? '').toString().trim();
         final latestSosLocationText = latestSosPoint != null
             ? _formatCoordinateValue(latestSosPoint)
-            : (latestSosData?['location'] ?? '').toString().trim().isEmpty
-            ? 'No SOS location yet'
-            : (latestSosData?['location'] ?? '').toString().trim();
+            : _isPlaceholderLocationText(rawSosLoc)
+                ? 'No SOS location yet'
+                : rawSosLoc;
 
         final latestByChild =
             <String, QueryDocumentSnapshot<Map<String, dynamic>>>{};
@@ -3528,14 +4028,11 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         final markers = <Marker>{};
         final circles = <Circle>{};
         var sosMarkersWithPoint = 0;
-        LatLng? firstSosMarkerPoint;
         latestByChild.forEach((childKey, doc) {
           final data = doc.data();
-          // Keep the pin on the coordinates the device sent with this help
-          // request. The saved child profile can be the phone or an older fix.
-          final point = _extractAlertCoordinates(data);
+          // Alert coords first; if SOS arrived without GPS, fall back to device.
+          final point = _resolveSosMapPoint(data);
           if (point == null) return;
-          firstSosMarkerPoint ??= point;
           final sender = _resolveStudentNameFromAlert(
             data,
             linkedNameByUid: linkedNameByUid,
@@ -3563,9 +4060,10 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
               : alertStatus == 'not_resolved'
               ? const Color(0xFF6D28D9)
               : const Color(0xFFCB392B);
+          // Distinct from live child/parent marker ids in LiveTrackingPanel.
           final markerId = _alertIsSelectedChild(data)
-              ? 'child-location'
-              : 'child-$childKey';
+              ? 'sos-selected'
+              : 'sos-$childKey';
 
           markers.add(
             Marker(
@@ -3594,348 +4092,223 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         });
 
         final hasSosPoints = sosMarkersWithPoint > 0;
+        final childOnline = _deviceStatus.toLowerCase() == 'active' ||
+            _deviceStatus.toLowerCase() == 'online';
 
-        final mapPoint = hasSosPoints
-            ? (latestSosPoint ?? firstSosMarkerPoint)
-            : (_childDeviceCoordinates ?? latestSosPoint);
-        final center = mapPoint ?? _childMapCenter;
-        final hasPoint = mapPoint != null;
-        if (hasPoint) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) return;
-            _focusParentMapOnPoint(center, zoom: 18);
-          });
-        }
-
-        final tagLabel = hasSosPoints
-            ? (sosMarkersWithPoint > 1
-                  ? '$sosMarkersWithPoint SOS MARKERS'
-                  : latestSosStatus == 'responded'
-                  ? 'ADMIN RESPONDED'
-                  : latestSosStatus == 'acknowledged'
-                  ? 'ACKNOWLEDGED'
-                  : latestSosStatus == 'not_resolved'
-                  ? 'NOT RESOLVED'
-                  : 'SOS LOCATION')
-            : hasPoint
-            ? 'NO ACTIVE ALERT'
-            : 'NO LOCATION YET';
-        final tagColor = latestSosStatus == 'responded'
-            ? const Color(0xFF111827)
-            : latestSosStatus == 'acknowledged'
-            ? const Color(0xFF9A3412)
-            : latestSosStatus == 'not_resolved'
-            ? const Color(0xFF5B21B6)
-            : hasSosPoints
-            ? const Color(0xFF7E1F14)
-            : const Color(0xFF0E5B3C);
-        final footerTitle = hasSosPoints
-            ? (latestSosStatus == 'responded'
-                ? 'ADMIN RESPONDED - $latestSosSender${latestSosLabel.isEmpty ? '' : ' | $latestSosLabel'}'
-                : latestSosStatus == 'acknowledged'
-                ? 'ACKNOWLEDGED - $latestSosSender${latestSosLabel.isEmpty ? '' : ' | $latestSosLabel'}'
-                : latestSosStatus == 'not_resolved'
-                ? 'NOT RESOLVED - $latestSosSender${latestSosLabel.isEmpty ? '' : ' | $latestSosLabel'}'
-                : 'SOS FROM $latestSosSender${latestSosLabel.isEmpty ? '' : ' | $latestSosLabel'}')
-            : 'NO ALERT MARKER';
-        final footerLocation = hasSosPoints
-            ? latestSosLocationText
-            : 'Marker appears when a help request is sent';
-
-        return Container(
-          height: 240,
-          decoration: BoxDecoration(
-            color: AppColors.white,
-            borderRadius: BorderRadius.circular(22),
-            border: Border.all(color: AppColors.border),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.08),
-                blurRadius: 16,
-                offset: const Offset(0, 8),
-              ),
-            ],
-          ),
-          child: Stack(
+        Widget? sosActions;
+        if (hasSosPoints && latestSosAlertId.isNotEmpty) {
+          sosActions = Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              Positioned.fill(
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(22),
-                  child: kIsWeb && !isGoogleMapsJsLoaded()
-                      ? _buildWebMapFallback(
-                          contextLabel: 'Parent Child Tracking Card',
-                        )
-                      : GoogleMap(
-                          key: const ValueKey('parent-map-main'),
-                          initialCameraPosition: CameraPosition(
-                            target: center,
-                            zoom: hasPoint ? 18 : 12,
-                          ),
-                          liteModeEnabled: _mobileMapLiteMode,
-                          mapType: MapType.normal,
-                          gestureRecognizers: _mapGestureRecognizers,
-                          zoomGesturesEnabled: true,
-                          scrollGesturesEnabled: true,
-                          markers: markers,
-                          circles: circles,
-                          myLocationEnabled: false,
-                          myLocationButtonEnabled: false,
-                          zoomControlsEnabled: false,
-                          mapToolbarEnabled: false,
-                          compassEnabled: false,
-                          rotateGesturesEnabled: false,
-                          tiltGesturesEnabled: false,
-                          onMapCreated: (controller) {
-                            _parentMapController = controller;
-                            if (hasPoint) {
-                              _focusParentMapOnPoint(
-                                center,
-                                zoom: 18,
-                                force: true,
-                              );
-                            }
-                          },
+              Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: () {
+                    if (latestSosStatus == 'active' ||
+                        latestSosStatus == 'verifying_speech') {
+                      _acknowledgeAlert(latestSosAlertId);
+                    } else if (latestSosStatus == 'acknowledged' ||
+                        latestSosStatus == 'not_resolved' ||
+                        latestSosStatus == 'responded') {
+                      _resolveAlertDone(latestSosAlertId);
+                    }
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 13,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: latestSosStatus == 'responded'
+                          ? const Color(0xFF111827)
+                          : latestSosStatus == 'acknowledged'
+                          ? const Color(0xFFEA580C)
+                          : latestSosStatus == 'not_resolved'
+                          ? const Color(0xFF6D28D9)
+                          : const Color(0xFFCB392B),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.6),
+                        width: 1,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.4),
+                          blurRadius: 8,
+                          offset: const Offset(0, 2),
                         ),
-                ),
-              ),
-              Positioned(
-                top: 14,
-                left: 14,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: tagColor,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: AppColors.gold.withValues(alpha: 0.3),
-                      width: 0.5,
+                      ],
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.check_circle_outline,
+                          color: Colors.white,
+                          size: 14,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          (latestSosStatus == 'active' ||
+                                  latestSosStatus == 'verifying_speech')
+                              ? 'ACKNOWLEDGE'
+                              : 'DONE',
+                          style: const TextStyle(
+                            fontFamily: _bf,
+                            color: Colors.white,
+                            fontSize: 10,
+                            letterSpacing: 1.2,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
+                ),
+              ),
+              if (latestSosStatus == 'acknowledged') ...[
+                const SizedBox(height: 6),
+                Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: () => _markAlertNotResolved(latestSosAlertId),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 13,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF6D28D9),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.6),
+                        ),
+                      ),
+                      child: const Text(
+                        'NOT RESOLVED',
+                        style: TextStyle(
+                          fontFamily: _bf,
+                          color: Colors.white,
+                          fontSize: 10,
+                          letterSpacing: 1.2,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              if (hasSosPoints) ...[
+                const SizedBox(height: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF7E1F14),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
                   child: Text(
-                    tagLabel,
+                    sosMarkersWithPoint > 1
+                        ? '$sosMarkersWithPoint SOS'
+                        : 'SOS · $latestSosSender',
                     style: const TextStyle(
                       fontFamily: _bf,
                       color: AppColors.gold,
                       fontSize: 9,
-                      letterSpacing: 1.8,
-                      fontWeight: FontWeight.w600,
+                      letterSpacing: 1.2,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
                 ),
-              ),
-              if (hasSosPoints && latestSosAlertId.isNotEmpty)
-                Positioned(
-                  top: 14,
-                  right: 14,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Material(
-                        color: Colors.transparent,
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(999),
-                          onTap: () {
-                            if (latestSosStatus == 'active' ||
-                                latestSosStatus == 'verifying_speech') {
-                              _acknowledgeAlert(latestSosAlertId);
-                            } else if (latestSosStatus == 'acknowledged' ||
-                                latestSosStatus == 'not_resolved' ||
-                                latestSosStatus == 'responded') {
-                              _resolveAlertDone(latestSosAlertId);
-                            }
-                          },
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 13,
-                              vertical: 6,
-                            ),
-                            decoration: BoxDecoration(
-                              color: latestSosStatus == 'responded'
-                                  ? const Color(0xFF111827)
-                                  : latestSosStatus == 'acknowledged'
-                                  ? const Color(0xFFEA580C)
-                                  : latestSosStatus == 'not_resolved'
-                                  ? const Color(0xFF6D28D9)
-                                  : const Color(0xFFCB392B),
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.6),
-                                width: 1,
-                              ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black.withValues(alpha: 0.4),
-                                  blurRadius: 8,
-                                  offset: const Offset(0, 2),
-                                ),
-                              ],
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Icon(
-                                  Icons.check_circle_outline,
-                                  color: Colors.white,
-                                  size: 14,
-                                ),
-                                const SizedBox(width: 5),
-                                Text(
-                                  (latestSosStatus == 'active' ||
-                                          latestSosStatus ==
-                                              'verifying_speech')
-                                      ? 'ACKNOWLEDGE'
-                                      : 'DONE',
-                                  style: const TextStyle(
-                                    fontFamily: _bf,
-                                    color: Colors.white,
-                                    fontSize: 10,
-                                    letterSpacing: 1.2,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                      if (latestSosStatus == 'acknowledged') ...[
-                        const SizedBox(height: 6),
-                        Material(
-                          color: Colors.transparent,
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(999),
-                            onTap: () =>
-                                _markAlertNotResolved(latestSosAlertId),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 13,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF6D28D9),
-                                borderRadius: BorderRadius.circular(999),
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: 0.6),
-                                ),
-                              ),
-                              child: const Text(
-                                'NOT RESOLVED',
-                                style: TextStyle(
-                                  fontFamily: _bf,
-                                  color: Colors.white,
-                                  fontSize: 10,
-                                  letterSpacing: 1.2,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                )
-              else
-                Positioned(
-                  top: 14,
-                  right: 14,
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(999),
-                      onTap: () => _loadDashboard(),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: AppColors.green.withValues(alpha: 0.9),
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: AppColors.gold.withValues(alpha: 0.8),
-                            width: 0.8,
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withValues(alpha: 0.25),
-                              blurRadius: 6,
-                              offset: const Offset(0, 2),
-                            ),
-                          ],
-                        ),
-                        child: const Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.refresh_rounded,
-                              color: AppColors.goldLt,
-                              size: 13,
-                            ),
-                            SizedBox(width: 4),
-                            Text(
-                              'REFRESH',
-                              style: TextStyle(
-                                fontFamily: _bf,
-                                color: AppColors.goldLt,
-                                fontSize: 9,
-                                letterSpacing: 1.2,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ],
-                        ),
+                if (latestSosLocationText.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      latestSosLabel.isEmpty
+                          ? latestSosLocationText
+                          : '$latestSosLocationText · $latestSosLabel',
+                      style: TextStyle(
+                        fontFamily: _bf,
+                        color: Colors.white.withValues(alpha: 0.9),
+                        fontSize: 9,
                       ),
                     ),
                   ),
-                ),
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: Container(
-                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [
-                        Colors.black.withValues(alpha: 0.02),
-                        Colors.black.withValues(alpha: 0.72),
-                      ],
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        footerTitle,
-                        style: const TextStyle(
-                          fontFamily: _bf,
-                          color: AppColors.gold,
-                          fontSize: 9,
-                          letterSpacing: 2.2,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        footerLocation,
-                        style: const TextStyle(
-                          fontFamily: _bf,
-                          color: Colors.white,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
+              ],
             ],
+          );
+        }
+
+        // Pull a fresh device doc once per SOS if we still have no map point.
+        if (latestSosAlertId.isNotEmpty &&
+            latestSosPoint == null &&
+            _childUid.isNotEmpty &&
+            _sosGpsRefreshForAlertId != latestSosAlertId) {
+          _sosGpsRefreshForAlertId = latestSosAlertId;
+          unawaited(_loadChildData(_childUid));
+        }
+
+        // During an open SOS, keep the child pin on the SOS/device fix so the
+        // map is never stuck on Manila while the alert banner is visible.
+        final trackingPoint = latestSosPoint ?? _childDeviceCoordinates;
+        final trackingGpsAvailable = trackingPoint != null &&
+            !_isDefaultManila(trackingPoint);
+        final trackingLabel = trackingPoint != null
+            ? _formatCoordinateValue(trackingPoint)
+            : (_isPlaceholderLocationText(_deviceLocation)
+                ? 'No GPS yet'
+                : _deviceLocation);
+
+        // Heal alert docs that still say "pending" once we have a map point.
+        if (latestSosData != null &&
+            latestSosAlertId.isNotEmpty &&
+            latestSosPoint != null &&
+            _isPlaceholderLocationText(
+              (latestSosData['location'] ?? '').toString(),
+            )) {
+          unawaited(
+            _firestore.collection('emergency_alerts').doc(latestSosAlertId).set({
+              'location': _formatCoordinateValue(latestSosPoint),
+              'latitude': latestSosPoint.latitude,
+              'longitude': latestSosPoint.longitude,
+              'coordinates': GeoPoint(
+                latestSosPoint.latitude,
+                latestSosPoint.longitude,
+              ),
+              'locationSource': 'device_fallback',
+              'locationBackfilledAt': FieldValue.serverTimestamp(),
+            }, SetOptions(merge: true)),
+          );
+        }
+
+        return LiveTrackingPanel(
+          childName: _childName,
+          childPosition: trackingPoint,
+          childLocationLabel: trackingLabel,
+          childLastUpdate: _childLastLocationUpdate ?? DateTime.now(),
+          childOnline: childOnline,
+          childGpsAvailable: trackingGpsAvailable || _childGpsAvailable,
+          childLocationSharingEnabled: _childLocationSharingEnabled,
+          deviceStatus: _deviceStatus,
+          childLocationSource: latestSosPoint != null
+              ? ((latestSosData?['locationSource'] ?? _childLocationSource)
+                  .toString())
+              : _childLocationSource,
+          sosMarkers: markers,
+          sosCircles: circles,
+          trackingEnabled: _liveTrackingEnabled,
+          mapHeight: 240,
+          onRefreshChild: () async {
+            if (_childUid.isNotEmpty) await _loadChildData(_childUid);
+          },
+          onPinDeviceToMyGps: _pinDeviceToMyExactGps,
+          overlayTopTrailing: sosActions,
+          webMapFallback: () => _buildWebMapFallback(
+            contextLabel: 'Parent Live Tracking',
           ),
         );
       },
@@ -3979,7 +4352,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           child: Column(
             children: [
               _RobotAvatar(mood: _avatarMood, size: 72),
-              const SizedBox(height: 14),
+              SizedBox(height: 14),
               Text(
                 _parentName,
                 style: TextStyle(
@@ -4038,7 +4411,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                     ),
                     const SizedBox(width: 8),
                     Text(
-                      '${_linkedStudents.length} Student${_linkedStudents.length == 1 ? '' : 's'} Linked',
+                      '${_linkedStudents.length} Device${_linkedStudents.length == 1 ? '' : 's'} Paired',
                       style: TextStyle(
                         fontFamily: _bf,
                         color: AppColors.goldLt,
@@ -4069,28 +4442,13 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             ),
             const SizedBox(height: 8),
             _buildDashboardRow(
-              'Connected Students',
-              _linkedStudents.length.toString(),
-            ),
-            const SizedBox(height: 8),
-            _buildDashboardRow('Student List', linkedPreview),
-            const SizedBox(height: 8),
-            _buildDashboardRow(
-              'Active Student',
-              _childName.isEmpty ? 'Not set' : _childName,
+              'Children',
+              _linkedStudents.isEmpty ? 'None yet — use Devices tab' : linkedPreview,
             ),
             const SizedBox(height: 14),
             _buildPanelAction(label: 'EDIT PROFILE', onTap: _showProfileDialog),
           ],
         ),
-        const SizedBox(height: 18),
-        _buildSectionLabel('LINK YOUR CHILD'),
-        const SizedBox(height: 10),
-        _buildLinkChildFeature(),
-        const SizedBox(height: 18),
-        _buildSectionLabel('GUARDIANS'),
-        const SizedBox(height: 10),
-        _buildGuardianManagement(),
         const SizedBox(height: 20),
         _buildSectionLabel('DANGER ZONE'),
         const SizedBox(height: 10),
@@ -4147,7 +4505,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
               ),
             ),
           ),
-          const SizedBox(height: 14),
+          SizedBox(height: 14),
           SizedBox(
             width: double.infinity,
             child: Material(
@@ -4204,7 +4562,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                     ),
                   ),
                   child: Text(
-                    'CHANGE ROLE TO STUDENT',
+                    'STUDENT ACCOUNTS RETIRED',
                     style: TextStyle(
                       fontFamily: _bf,
                       color: const Color(0xFFCB392B),
@@ -4221,205 +4579,6 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       ),
     );
   }
-
-  Widget _buildLinkChildFeature() {
-    return _buildDashboardPanel(
-      title: 'Link Your Child',
-      subtitle: 'CONNECTED STUDENTS & INVITATIONS',
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            const Text(
-              'LINKED STUDENTS',
-              style: TextStyle(
-                fontFamily: _bf,
-                fontSize: 9,
-                letterSpacing: 3,
-                color: AppColors.gold,
-                fontWeight: FontWeight.w400,
-              ),
-            ),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: AppColors.green.withValues(alpha: 0.1),
-                borderRadius: BorderRadius.circular(99),
-                border: Border.all(
-                  color: AppColors.gold.withValues(alpha: 0.3),
-                  width: 0.5,
-                ),
-              ),
-              child: Text(
-                '${_linkedStudents.length} Connected',
-                style: const TextStyle(
-                  fontFamily: _bf,
-                  fontSize: 9,
-                  letterSpacing: 1,
-                  color: AppColors.green,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        if (_linkedStudents.isEmpty)
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            decoration: BoxDecoration(
-              color: AppColors.white,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: AppColors.border),
-            ),
-            child: const Text(
-              'No linked students yet. Send an invitation below to connect your child.',
-              style: TextStyle(
-                fontFamily: _bf,
-                fontSize: 11,
-                color: AppColors.textSub,
-              ),
-            ),
-          )
-        else
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: _linkedStudents.map((student) {
-              final isSelected = student.uid == _childUid;
-              final shortUid = student.uid.length > 6
-                  ? student.uid.substring(0, 6)
-                  : student.uid;
-              return ChoiceChip(
-                label: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      isSelected ? Icons.check_circle : Icons.person_outline,
-                      size: 13,
-                      color: isSelected ? AppColors.white : AppColors.green,
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      '${student.name} - $shortUid',
-                      style: TextStyle(
-                        fontFamily: _bf,
-                        fontSize: 10,
-                        color: isSelected ? AppColors.white : AppColors.green,
-                        fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
-                      ),
-                    ),
-                  ],
-                ),
-                selected: isSelected,
-                onSelected: (_) => _switchActiveChild(student.uid),
-                selectedColor: AppColors.green,
-                backgroundColor: AppColors.white,
-                side: BorderSide(
-                  color: isSelected
-                      ? AppColors.gold.withValues(alpha: 0.8)
-                      : AppColors.border,
-                ),
-              );
-            }).toList(),
-          ),
-        const SizedBox(height: 18),
-        const Divider(color: AppColors.border, height: 1),
-        const SizedBox(height: 14),
-        const Text(
-          'INVITE STUDENT',
-          style: TextStyle(
-            fontFamily: _bf,
-            fontSize: 9,
-            letterSpacing: 3,
-            color: AppColors.gold,
-            fontWeight: FontWeight.w400,
-          ),
-        ),
-        const SizedBox(height: 6),
-        const Text(
-          'Enter student UID or phone number to link your child to this dashboard.',
-          style: TextStyle(
-            fontFamily: _bf,
-            fontSize: 10,
-            color: AppColors.textSub,
-          ),
-        ),
-        const SizedBox(height: 12),
-        _DashLuxuryField(
-          label: 'STUDENT UID',
-          hint: 'Enter student UID',
-          controller: _inviteStudentUidCtrl,
-        ),
-        const SizedBox(height: 12),
-        _DashLuxuryField(
-          label: 'OR STUDENT PHONE NUMBER',
-          hint: 'Example: +63 9XXXXXXXXX or 09XXXXXXXXX',
-          controller: _inviteStudentPhoneCtrl,
-          keyboardType: TextInputType.phone,
-        ),
-        const SizedBox(height: 8),
-        const Text(
-          'Student must accept this invitation from their dashboard.',
-          style: TextStyle(
-            fontFamily: _bf,
-            fontSize: 10,
-            color: AppColors.textSub,
-          ),
-        ),
-        const SizedBox(height: 14),
-        SizedBox(
-          width: double.infinity,
-          child: Material(
-            color: AppColors.green,
-            borderRadius: BorderRadius.circular(4),
-            child: InkWell(
-              onTap: _isSendingInvite ? null : _handleSendInvitationInProfile,
-              child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 14),
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(4),
-                  border: Border.all(
-                    color: AppColors.gold.withValues(alpha: 0.65),
-                  ),
-                ),
-                child: _isSendingInvite
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: AppColors.gold,
-                        ),
-                      )
-                    : const Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(Icons.send_rounded, size: 14, color: AppColors.goldLt),
-                          SizedBox(width: 8),
-                          Text(
-                            'SEND INVITATION',
-                            style: TextStyle(
-                              fontFamily: _bf,
-                              fontSize: 11,
-                              letterSpacing: 3,
-                              color: AppColors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-
 
   Widget _buildDashboardPanel({
     required String title,
@@ -4454,7 +4613,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
               fontWeight: FontWeight.w500,
             ),
           ),
-          const SizedBox(height: 6),
+          SizedBox(height: 6),
           Text(
             title,
             style: TextStyle(
@@ -4466,16 +4625,16 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
               fontStyle: FontStyle.italic,
             ),
           ),
-          const SizedBox(height: 12),
+          SizedBox(height: 12),
           Container(
             height: 1,
-            decoration: const BoxDecoration(
+            decoration: BoxDecoration(
               gradient: LinearGradient(
                 colors: [AppColors.border, Colors.transparent],
               ),
             ),
           ),
-          const SizedBox(height: 14),
+          SizedBox(height: 14),
           ...children,
         ],
       ),
@@ -4503,7 +4662,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
               fontWeight: FontWeight.w500,
             ),
           ),
-          const SizedBox(width: 10),
+          SizedBox(width: 10),
           Expanded(
             child: Text(
               value,
@@ -4594,7 +4753,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           Row(
             children: [
               _RobotAvatar(mood: _avatarMood, size: 40),
-              const SizedBox(width: 10),
+              SizedBox(width: 10),
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -4624,7 +4783,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
               _RobotAvatar(mood: _avatarMood, size: 42),
             ],
           ),
-          const SizedBox(height: 20),
+          SizedBox(height: 20),
           Text(
             _getDynamicGreeting(),
             style: TextStyle(
@@ -4832,7 +4991,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             fontWeight: FontWeight.w400,
           ),
         ),
-        const SizedBox(width: 12),
+        SizedBox(width: 12),
         Expanded(
           child: Container(
             height: 1,
@@ -5008,10 +5167,10 @@ class _StatusPill extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           Icon(Icons.circle, color: dotColor, size: 6),
-          const SizedBox(width: 6),
+          SizedBox(width: 6),
           Text(
             label,
-            style: const TextStyle(
+            style: TextStyle(
               fontFamily: 'JosefinSans',
               color: Color(0xFFEAF2ED),
               fontSize: 10,
@@ -5028,7 +5187,7 @@ class _StatusPill extends StatelessWidget {
 class _AlertBadge extends StatelessWidget {
   final String label;
   final bool isActive;
-  const _AlertBadge({required this.label, required this.isActive});
+  _AlertBadge({required this.label, required this.isActive});
 
   @override
   Widget build(BuildContext context) {
@@ -5130,7 +5289,7 @@ class _DashLuxuryFieldState extends State<_DashLuxuryField>
         children: [
           Text(
             widget.label,
-            style: const TextStyle(
+            style: TextStyle(
               fontFamily: 'JosefinSans',
               fontSize: 9,
               letterSpacing: 4,
@@ -5138,7 +5297,7 @@ class _DashLuxuryFieldState extends State<_DashLuxuryField>
               fontWeight: FontWeight.w300,
             ),
           ),
-          const SizedBox(height: 8),
+          SizedBox(height: 8),
           Stack(
             children: [
               Container(
@@ -5154,7 +5313,7 @@ class _DashLuxuryFieldState extends State<_DashLuxuryField>
                   controller: widget.controller,
                   keyboardType: widget.keyboardType,
                   obscureText: false,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontFamily: 'JosefinSans',
                     fontSize: 14,
                     letterSpacing: 1,
@@ -5368,14 +5527,14 @@ class _StudentStatusCard extends StatelessWidget {
                                 : AppColors.textSub,
                           ),
                         ),
-                        const SizedBox(width: 12),
+                        SizedBox(width: 12),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
                                 student.name.toUpperCase(),
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontFamily: 'JosefinSans',
                                   fontSize: 13,
                                   fontWeight: FontWeight.bold,
@@ -5400,14 +5559,14 @@ class _StudentStatusCard extends StatelessWidget {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 12),
-                    const Divider(color: AppColors.border, height: 1),
+                    SizedBox(height: 12),
+                    Divider(color: AppColors.border, height: 1),
                     const SizedBox(height: 10),
                     _buildDetailRow('Route', activeRoute),
                     const SizedBox(height: 6),
                     _buildDetailRow('Location', locationStr),
                     if (hasWalk) ...[
-                      const SizedBox(height: 6),
+                      SizedBox(height: 6),
                       _buildDetailRow(
                         'Distance',
                         '${distanceKm.toStringAsFixed(1)} km',
@@ -5431,7 +5590,7 @@ class _StudentStatusCard extends StatelessWidget {
           width: 80,
           child: Text(
             label,
-            style: const TextStyle(
+            style: TextStyle(
               fontFamily: 'JosefinSans',
               fontSize: 11,
               fontWeight: FontWeight.w500,
@@ -5442,7 +5601,7 @@ class _StudentStatusCard extends StatelessWidget {
         Expanded(
           child: Text(
             value,
-            style: const TextStyle(
+            style: TextStyle(
               fontFamily: 'JosefinSans',
               fontSize: 11,
               fontWeight: FontWeight.w600,
