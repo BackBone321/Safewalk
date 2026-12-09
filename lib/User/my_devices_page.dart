@@ -221,103 +221,205 @@ class _MyDevicesPageState extends State<MyDevicesPage> {
   }
 
   Future<void> _editGuardian(ManagedDevice device) async {
-    final nameCtrl = TextEditingController(text: device.guardianName);
-    final phoneCtrl =
-        TextEditingController(text: device.guardianMobileNumber);
-    final secondaryCtrl =
-        TextEditingController(text: device.secondaryGuardianMobileNumber);
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: AppColors.white,
-        title: const Text(
-          'SOS SMS recipients',
-          style: TextStyle(fontFamily: _hf),
-        ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'These mobile numbers will only receive emergency SOS/HELP '
-                'text messages from ${device.deviceName}. They will not receive '
-                'regular GPS updates or routine notifications.',
-                style: TextStyle(
-                  fontFamily: _bf,
-                  fontSize: 12,
-                  color: AppColors.textSub,
-                  height: 1.35,
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: nameCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Guardian name',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: phoneCtrl,
-                keyboardType: TextInputType.phone,
-                decoration: const InputDecoration(
-                  labelText: 'Guardian Mobile (Primary SOS SMS)',
-                  helperText:
-                      'Primary number that receives SOS/HELP SMS from this device.',
-                  hintText: '09XXXXXXXXX or +639…',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: secondaryCtrl,
-                keyboardType: TextInputType.phone,
-                decoration: const InputDecoration(
-                  labelText: 'Secondary Mobile (Optional SOS SMS)',
-                  helperText:
-                      'Optional additional number that also receives SOS/HELP SMS.',
-                  hintText: 'Leave blank to remove',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: AppColors.green),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-    if (saved != true) return;
+    // Seed from devices/{id} — same doc ESP32 + My Devices use.
+    ManagedDevice latest = device;
     setState(() => _busyDeviceId = device.deviceId);
     try {
-      await _service.updateEmergencyContact(
+      final fresh = await _service.loadDeviceSosConfig(
         parentUid: widget.parentUid,
         deviceId: device.deviceId,
-        guardianName: nameCtrl.text.trim(),
-        guardianMobileNumber: phoneCtrl.text.trim(),
-        secondaryGuardianMobileNumber: secondaryCtrl.text.trim(),
       );
-      _snack(
-        'SOS SMS recipients saved to Firestore for this device. '
-        'Keep the tracker powered/online so it can download the numbers, '
-        'then trigger SOS again. No text = device has not cached the numbers yet.',
-      );
-    } catch (e) {
-      _snack(e.toString().replaceFirst('Bad state: ', ''), error: true);
+      if (fresh != null) latest = fresh;
+    } catch (_) {
+      // Fall back to streamed card values if the one-shot read fails.
     } finally {
       if (mounted) setState(() => _busyDeviceId = null);
     }
+
+    final nameCtrl = TextEditingController(text: latest.guardianName);
+    final phoneCtrl =
+        TextEditingController(text: latest.guardianMobileNumber);
+    final secondaryCtrl =
+        TextEditingController(text: latest.secondaryGuardianMobileNumber);
+
+    final savedOk = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        var saving = false;
+        String? formError;
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            Future<void> onSave() async {
+              if (saving) return;
+              // Capture live field values BEFORE closing (web can clear
+              // controllers when the dialog TextFields dispose).
+              final name = nameCtrl.text.trim();
+              final primary = phoneCtrl.text.trim();
+              final secondary = secondaryCtrl.text.trim();
+
+              final primaryErr = GuardianPhone.validationError(primary);
+              if (primaryErr != null) {
+                setDialogState(() => formError = primaryErr);
+                return;
+              }
+              if (secondary.isNotEmpty) {
+                final secondaryErr = GuardianPhone.validationError(secondary);
+                if (secondaryErr != null) {
+                  setDialogState(() => formError = 'Secondary: $secondaryErr');
+                  return;
+                }
+                if (GuardianPhone.normalize(secondary) ==
+                    GuardianPhone.normalize(primary)) {
+                  setDialogState(
+                    () => formError =
+                        'Secondary SOS number must differ from the primary number.',
+                  );
+                  return;
+                }
+              }
+
+              setDialogState(() {
+                saving = true;
+                formError = null;
+              });
+              try {
+                await _service.updateEmergencyContact(
+                  parentUid: widget.parentUid,
+                  deviceId: device.deviceId,
+                  guardianName: name,
+                  guardianMobileNumber: primary,
+                  secondaryGuardianMobileNumber: secondary,
+                );
+                if (ctx.mounted) Navigator.pop(ctx, true);
+              } catch (e) {
+                setDialogState(() {
+                  saving = false;
+                  formError =
+                      e.toString().replaceFirst('Bad state: ', '');
+                });
+              }
+            }
+
+            return AlertDialog(
+              backgroundColor: AppColors.white,
+              title: const Text(
+                'SOS SMS recipients',
+                style: TextStyle(fontFamily: _hf),
+              ),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'These mobile numbers will only receive emergency SOS/HELP '
+                      'text messages from ${latest.deviceName}. They will not receive '
+                      'regular GPS updates or routine notifications.',
+                      style: TextStyle(
+                        fontFamily: _bf,
+                        fontSize: 12,
+                        color: AppColors.textSub,
+                        height: 1.35,
+                      ),
+                    ),
+                    if (latest.configurationVersion > 0) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'Current config: ${latest.sosSyncLabel}'
+                        ' (v${latest.configurationVersion})'
+                        '${latest.appliedConfigurationVersion > 0 ? ' · device applied v${latest.appliedConfigurationVersion}' : ''}',
+                        style: TextStyle(
+                          fontFamily: _bf,
+                          fontSize: 11,
+                          color: AppColors.textSub,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: nameCtrl,
+                      enabled: !saving,
+                      textCapitalization: TextCapitalization.words,
+                      decoration: const InputDecoration(
+                        labelText: 'Guardian name',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: phoneCtrl,
+                      enabled: !saving,
+                      keyboardType: TextInputType.phone,
+                      decoration: const InputDecoration(
+                        labelText: 'Guardian Mobile (Primary SOS SMS)',
+                        helperText:
+                            'Primary number that receives SOS/HELP SMS from this device.',
+                        hintText: '09XXXXXXXXX or +639…',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: secondaryCtrl,
+                      enabled: !saving,
+                      keyboardType: TextInputType.phone,
+                      decoration: const InputDecoration(
+                        labelText: 'Secondary Mobile (Optional SOS SMS)',
+                        helperText:
+                            'Optional additional number that also receives SOS/HELP SMS.',
+                        hintText: 'Leave blank to remove',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    if (formError != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        formError!,
+                        style: TextStyle(
+                          fontFamily: _bf,
+                          fontSize: 12,
+                          color: Colors.red.shade700,
+                        ),
+                      ),
+                    ],
+                    if (saving) ...[
+                      const SizedBox(height: 12),
+                      const LinearProgressIndicator(),
+                    ],
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: saving ? null : () => Navigator.pop(ctx, false),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppColors.green,
+                  ),
+                  onPressed: saving ? null : onSave,
+                  child: Text(saving ? 'Saving…' : 'Save'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    nameCtrl.dispose();
+    phoneCtrl.dispose();
+    secondaryCtrl.dispose();
+
+    if (savedOk != true || !mounted) return;
+    _restartDeviceStream();
+    _snack(
+      'SOS SMS recipients saved. Status is PENDING until the device '
+      'pulls the new numbers (online heartbeat / CFGSYNC). '
+      'No firmware re-upload needed.',
+    );
   }
 
   Future<void> _refreshPresence(ManagedDevice device) async {
@@ -891,6 +993,29 @@ class _DeviceCard extends StatelessWidget {
           ),
           _kv('Registration', device.registrationStatus),
           _kv('SOS SMS recipients', _guardianLabel),
+          _kv(
+            'Primary guardian',
+            _maskPhone(device.guardianMobileNumber).isEmpty
+                ? 'Not set'
+                : '${device.guardianName.isEmpty ? 'Guardian' : device.guardianName} · ${_maskPhone(device.guardianMobileNumber)}',
+          ),
+          _kv(
+            'Secondary guardian',
+            _maskPhone(device.secondaryGuardianMobileNumber).isEmpty
+                ? 'None'
+                : _maskPhone(device.secondaryGuardianMobileNumber),
+          ),
+          _kv(
+            'SOS config status',
+            () {
+              final base = device.sosSyncLabel;
+              if (device.configurationVersion <= 0) return base;
+              final applied = device.appliedConfigurationVersion > 0
+                  ? ' · applied v${device.appliedConfigurationVersion}'
+                  : '';
+              return '$base (v${device.configurationVersion}$applied)';
+            }(),
+          ),
           if (device.batteryPercent != null)
             _kv('Battery', '${device.batteryPercent!.round()}%'),
           const SizedBox(height: 10),

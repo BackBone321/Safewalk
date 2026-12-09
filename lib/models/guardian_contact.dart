@@ -89,79 +89,48 @@ class GuardianPhone {
   static const String invalidMessage =
       'Enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX).';
 
-  /// Legacy demo / device-SIM numbers — never use as SOS SMS recipients.
-  static const Set<String> blockedNormalized = {
-    '+639568165326',
-    '+639129457063',
-  };
-
-  static bool isBlocked(String raw) {
-    final digits = raw.replaceAll(RegExp(r'\D'), '');
-    if (digits == '9568165326' ||
-        digits == '09568165326' ||
-        digits == '639568165326' ||
-        digits.endsWith('9568165326') ||
-        digits == '9129457063' ||
-        digits == '09129457063' ||
-        digits == '639129457063' ||
-        digits.endsWith('9129457063')) {
-      return true;
-    }
-    final cleaned = raw.trim().replaceAll(RegExp(r'[\s\-().]'), '');
-    return cleaned == '+639568165326' ||
-        cleaned == '639568165326' ||
-        cleaned == '+639129457063' ||
-        cleaned == '639129457063';
-  }
-
   /// Digits / + only; strips spaces, dashes, parentheses, and dots.
-  /// Returns empty string for blocked legacy numbers.
   static String normalize(String raw) {
     final cleaned = raw.trim().replaceAll(RegExp(r'[\s\-().]'), '');
     if (cleaned.isEmpty) return '';
 
-    String normalized;
     if (cleaned.startsWith('+6309') && cleaned.length == 14) {
-      normalized = '+63${cleaned.substring(4)}';
-    } else if (cleaned.startsWith('+639') && cleaned.length == 13) {
-      normalized = cleaned;
-    } else if (cleaned.startsWith('+63') && cleaned.length == 13) {
-      normalized = cleaned;
-    } else if (cleaned.startsWith('09') && cleaned.length == 11) {
-      normalized = '+63${cleaned.substring(1)}';
-    } else if (cleaned.startsWith('639') && cleaned.length == 12) {
-      normalized = '+$cleaned';
-    } else if (cleaned.startsWith('9') && cleaned.length == 10) {
-      normalized = '+63$cleaned';
-    } else if (cleaned.startsWith('+')) {
-      normalized = cleaned;
-    } else {
-      normalized = cleaned;
+      return '+63${cleaned.substring(4)}';
     }
-
-    if (blockedNormalized.contains(normalized)) return '';
-    final digits = normalized.replaceAll(RegExp(r'\D'), '');
-    if (digits.endsWith('9568165326')) return '';
-    return normalized;
+    if (cleaned.startsWith('+639') && cleaned.length == 13) {
+      return cleaned;
+    }
+    if (cleaned.startsWith('+63') && cleaned.length == 13) {
+      return cleaned;
+    }
+    if (cleaned.startsWith('09') && cleaned.length == 11) {
+      return '+63${cleaned.substring(1)}';
+    }
+    if (cleaned.startsWith('639') && cleaned.length == 12) {
+      return '+$cleaned';
+    }
+    if (cleaned.startsWith('9') && cleaned.length == 10) {
+      return '+63$cleaned';
+    }
+    if (cleaned.startsWith('+')) {
+      return cleaned;
+    }
+    return cleaned;
   }
 
   /// Strict PH mobile: exactly +639 + 9 digits (Globe/Smart/DITO-style).
   static bool isValid(String raw) {
-    if (isBlocked(raw)) return false;
     final normalized = normalize(raw);
     return RegExp(r'^\+639\d{9}$').hasMatch(normalized);
   }
 
   static String? validationError(String raw) {
     if (raw.trim().isEmpty) return invalidMessage;
-    if (isBlocked(raw)) {
-      return 'That number is not allowed. Enter the parent or guardian mobile only.';
-    }
     if (!isValid(raw)) return invalidMessage;
     return null;
   }
 
-  /// Drop blocked numbers from a CSV of SOS recipients.
+  /// Normalize and keep valid PH mobiles from a CSV.
   static String scrubCsv(String csv) {
     final parts = csv
         .split(RegExp(r'[,;]'))

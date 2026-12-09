@@ -148,26 +148,6 @@ async function verifyVoiceDistressSpeech(base64Audio) {
   };
 }
 
-/** Legacy demo / device-SIM numbers — never SOS SMS recipients. */
-const BLOCKED_SOS_PHONES = new Set([
-  "+639568165326",
-  "+639129457063",
-]);
-
-function isBlockedSosPhone(raw) {
-  const digits = String(raw || "").replace(/\D/g, "");
-  if (
-    digits.endsWith("9568165326") ||
-    digits.endsWith("9129457063") ||
-    digits === "09568165326" ||
-    digits === "09129457063"
-  ) {
-    return true;
-  }
-  const normalized = normalizeGuardianPhone(raw);
-  return BLOCKED_SOS_PHONES.has(normalized);
-}
-
 function normalizeGuardianPhone(raw) {
   const cleaned = String(raw || "").trim().replace(/[\s\-().]/g, "");
   if (!cleaned) return "";
@@ -187,14 +167,10 @@ function normalizeGuardianPhone(raw) {
   } else if (cleaned.startsWith("+")) {
     normalized = cleaned;
   }
-  if (BLOCKED_SOS_PHONES.has(normalized)) return "";
-  const digits = normalized.replace(/\D/g, "");
-  if (digits.endsWith("9568165326") || digits.endsWith("9129457063")) return "";
   return normalized;
 }
 
 function isValidGuardianPhone(raw) {
-  if (isBlockedSosPhone(raw)) return false;
   // Strict Philippine mobile: +639XXXXXXXXX
   return /^\+639\d{9}$/.test(normalizeGuardianPhone(raw));
 }

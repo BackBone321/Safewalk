@@ -14,6 +14,7 @@
 #define EIDSP_QUANTIZE_FILTERBANK 0
 
 #include <HardwareSerial.h>
+#include <Preferences.h>
 #include <driver/i2s.h>
 #include <driver/gpio.h>
 #include <math.h>
@@ -57,8 +58,8 @@ const char DEVICE_NAME[] = "LilyGo Tracker 001";
 
 // Emergency SMS recipients come ONLY from this device's Firestore config
 // (parentPhoneNumber / guardianPhonesCsv / primaryEmergencyMobile /
-// secondaryEmergencyMobile), cached in RAM after fetchDeviceConfig().
-// Do NOT hardcode guardian numbers — offline SOS uses the last cached values.
+// secondaryEmergencyMobile). Cached in RAM + NVS after fetchDeviceConfig().
+// Do NOT hardcode guardian numbers — offline SOS uses the last verified cache.
 // These numbers receive HELP/SOS SMS only — never routine GPS updates.
 
 // Dynamic variables populated at runtime from SIM (AT+CNUM) and Firestore
@@ -69,8 +70,15 @@ String dynamicStudentName = "";
 String dynamicDeviceNickname = "";
 String dynamicParentUid = "";
 String dynamicStudentUid = "";
+long dynamicConfigVersion = 0;
 bool pendingEmergencySMSCoordinateUpdate = false;
 String pendingUpdateTriggerType = "sos";
+Preferences sosPrefs;
+// Parent number changes: poll Firestore while online (configurable).
+#ifndef SAFEWALK_CONFIG_POLL_MS
+// 30s: frequent 10s polls steal the modem from the mic and break HELP confirmations.
+#define SAFEWALK_CONFIG_POLL_MS 30000UL
+#endif
 
 #define TINY_GSM_MODEM_A7672X
 #include <TinyGsmClient.h>
@@ -200,8 +208,19 @@ bool queryA7670CGPSINFO(double& lat, double& lon);
 bool queryA7670CellularLBS(double& lat, double& lon);
 bool syncDeviceCoordinatesToFirestore(double lat, double lon);
 bool syncDeviceHeartbeatToFirestore();
+bool reportSosSyncStatus(const char* status);
+bool waitHttpActionResult(int expectedMethod, int& httpCode, int& dataLen,
+                          unsigned long timeoutMs);
+bool applySosConfigAtomic(long remoteVer, const String& primary,
+                          const String& secondary, const String& parentUid,
+                          bool forceApply);
+void loadSosCacheFromNvs();
+void saveSosCacheToNvs();
 bool getGPSLocation(double& lat, double& lon);
 bool isValidLatLon(double lat, double lon);
+long parseJsonIntegerField(const String& json, const String& fieldName);
+bool convertModemLatLon(double rawLat, const String& ns, double rawLon, const String& ew,
+                        double& outLat, double& outLon);
 unsigned long gpsFixAgeMs();
 unsigned long lbsFixAgeMs();
 bool storeSatelliteFix(double lat, double lon, const char* via);
@@ -209,6 +228,8 @@ String getField(const String& data, char separator, int index);
 bool setupNetwork();
 bool triggerFirebaseAlert(double lat, double lon, const String& triggerType = "sos");
 bool setupSMS();
+bool ensureCellularRegisteredForSms(unsigned long timeoutMs = 45000UL);
+bool ensureSmscConfigured();
 void logSmsDiagnostics();
 bool sendSMSAlert(double lat, double lon, const String& triggerType = "sos");
 SmsOutcome sendSMSViaModem(const String& recipient, const String& message, int smsServiceDomain, bool primed = false);
@@ -224,7 +245,7 @@ void abortPendingSmsPrompt();
 void checkIncomingModemData();
 void handleIncomingSMS(int smsIndex);
 void flushModemBuffer();
-bool fetchDeviceConfig();
+bool fetchDeviceConfig(bool forceApply = false);
 bool autoRegisterDeviceInFirestore();
 bool ensureAppNetwork();
 bool ensureModemResponsive(const char* reason);
@@ -257,6 +278,9 @@ void setup() {
   Serial.println("=========================================");
   Serial.println("   Safewalk Tracker starting up...       ");
   Serial.println("=========================================");
+
+  // Last verified SOS recipients survive reboot (no firmware reflash for number changes).
+  loadSosCacheFromNvs();
 
   // GPIO 14 is the wired help switch to GND.
   // GPIO 0 (BOOT) is not an alert button. On this board it sits low beside the modem
@@ -306,7 +330,7 @@ void setup() {
   Serial.println("System Ready. Button SOS + voice HELP active.");
   // If Serial still shows maps.google / "SAFEWALK SOS! HELP from" / CMS quirk,
   // this board is still running the OLD flash — re-upload this .ino.
-  Serial.println("[SMS] FW build: short-HELP-no-URL (no maps link, CMS ERROR = retry)");
+  Serial.println("[SMS] FW build: short-HELP-no-URL + PS-SMS fallback (Smart LTE)");
   Serial.println("[VOICE] Mic SOS is HELP-only (TABANG disabled). Speak HELP clearly.");
   Serial.println("[VOICE] Serial: REC help|tabang|noise | TESTSMS | CFGSYNC | MICDIAG on|off");
   Serial.printf("[VOICE] Model %s v%d @ %d Hz | labels:",
@@ -436,13 +460,28 @@ void loop() {
   // 3. Process continuous GPS serial stream to maintain exact real-time coordinates
   processGPSStream();
 
-  // 4. Heartbeat every 60s (lastSeen) so Parent App shows Online without requiring GPS.
-  //    Full coordinate sync every 180s when a valid fix is available.
+  // 4. SOS contact poll (default 10s) — must claim modem bus from I2S or HTTP 706s.
+  //    Never run during an active SOS/SMS transaction.
   static unsigned long lastHeartbeatTime = 0;
   static unsigned long lastLocationSyncTime = 0;
-  if (millis() - lastHeartbeatTime > 60000UL) {
+  static unsigned long lastConfigPullTime = 0;
+  if (!emergencyAlertBusy &&
+      (millis() - lastConfigPullTime > SAFEWALK_CONFIG_POLL_MS ||
+       (dynamicParentPhone.length() == 0 && millis() - lastConfigPullTime > 3000UL))) {
+    lastConfigPullTime = millis();
+    Serial.println("[CONFIG] Checking Firestore configuration...");
+    claimModemBusFromI2S("CFGPOLL");
+    fetchDeviceConfig(false);
+    if (millis() - lastHeartbeatTime > 60000UL) {
+      lastHeartbeatTime = millis();
+      syncDeviceHeartbeatToFirestore();
+    }
+    releaseModemBusToI2S();
+  } else if (!emergencyAlertBusy && millis() - lastHeartbeatTime > 60000UL) {
     lastHeartbeatTime = millis();
+    claimModemBusFromI2S("HEARTBEAT");
     syncDeviceHeartbeatToFirestore();
+    releaseModemBusToI2S();
   }
   if (millis() - lastLocationSyncTime > 180000UL) {
     lastLocationSyncTime = millis();
@@ -550,13 +589,27 @@ bool ensureSimReadyForSms() {
       continue;
     }
     if (response.indexOf("READY") != -1) {
-      Serial.println("[SMS] SIM READY for emergency SMS.");
+      Serial.println("[SMS][STAGE3] SIM READY for emergency SMS.");
       return true;
     }
-    Serial.printf("[SMS] SIM not ready yet (%s) — retry %d/12\n", response.c_str(), i + 1);
+    // Hardware: missing/unseated SIM — do not burn 12 retries / CFUN cycles.
+    if (response.indexOf("SIM not inserted") != -1 ||
+        response.indexOf("SIM NOT INSERTED") != -1) {
+      Serial.println("[SMS][STAGE3] FAIL: +CME ERROR: SIM not inserted.");
+      Serial.println("[SMS][STAGE3] Reseat the Nano-SIM (gold contacts down), power-cycle,");
+      Serial.println("[SMS][STAGE3] then Serial: CFGSYNC then TESTSMS. Software cannot send SMS without SIM.");
+      return false;
+    }
+    if (response.indexOf("SIM failure") != -1 ||
+        response.indexOf("SIM FAILURE") != -1) {
+      Serial.println("[SMS][STAGE3] FAIL: SIM failure — clean contacts / try another SIM.");
+      return false;
+    }
+    Serial.printf("[SMS][STAGE3] SIM not ready yet (%s) — retry %d/12\n",
+                  response.c_str(), i + 1);
     if (i == 4) {
       // Soft radio bounce often clears transient "SIM failure" after I2S/modem bus reclaim.
-      Serial.println("[SMS] Soft radio recover AT+CFUN=1,1 ...");
+      Serial.println("[SMS] Soft radio recover AT+CFUN=0 / AT+CFUN=1 ...");
       sendATCommand("AT+CFUN=0", response, 3000);
       delay(1500);
       sendATCommand("AT+CFUN=1", response, 8000);
@@ -564,7 +617,7 @@ bool ensureSimReadyForSms() {
     }
     delay(800);
   }
-  Serial.println("[SMS] WARNING: SIM still not READY — SMS may fail. Reseat SIM / check load.");
+  Serial.println("[SMS][STAGE3] WARNING: SIM still not READY — SMS may fail. Reseat SIM / check load.");
   return false;
 }
 
@@ -940,6 +993,37 @@ bool isValidLatLon(double lat, double lon) {
   if (lat == 0.0 && lon == 0.0) return false;
   // Reject known placeholder Manila default sometimes used in demos.
   if (fabs(lat - 14.5995) < 0.005 && fabs(lon - 120.9842) < 0.005) return false;
+  // Safewalk trackers run in the PH — drop NMEA mis-parses like 0.14,1.39
+  // (decimal degrees wrongly converted as DDMM).
+  if (lat < 4.0 || lat > 21.5 || lon < 116.0 || lon > 127.5) return false;
+  return true;
+}
+
+// A7670 may return NMEA DDMM.MMMM or already-decimal degrees. Wrongly applying
+// DDMM to decimal PH coords yields Atlantic junk (~0.14, ~1.39).
+bool convertModemLatLon(double rawLat, const String& ns, double rawLon, const String& ew,
+                        double& outLat, double& outLon) {
+  double lat = 0.0;
+  double lon = 0.0;
+  if (rawLat >= 4.0 && rawLat <= 21.5 && rawLon >= 116.0 && rawLon <= 127.5) {
+    lat = rawLat;
+    lon = rawLon;
+  } else {
+    int latDeg = (int)(rawLat / 100.0);
+    double latMin = rawLat - (latDeg * 100.0);
+    int lonDeg = (int)(rawLon / 100.0);
+    double lonMin = rawLon - (lonDeg * 100.0);
+    if (latMin < 0.0 || latMin >= 60.0 || lonMin < 0.0 || lonMin >= 60.0) {
+      return false;
+    }
+    lat = latDeg + (latMin / 60.0);
+    lon = lonDeg + (lonMin / 60.0);
+  }
+  if (ns == "S" || ns == "s") lat = -lat;
+  if (ew == "W" || ew == "w") lon = -lon;
+  if (!isValidLatLon(lat, lon)) return false;
+  outLat = lat;
+  outLon = lon;
   return true;
 }
 
@@ -979,19 +1063,12 @@ void parseNMEASentence(const String& sentence) {
       String lonEW  = getField(sentence, ',', 5);
 
       if (latStr.length() > 0 && lonStr.length() > 0) {
-        double rawLat = latStr.toDouble();
-        int latDeg = (int)(rawLat / 100);
-        double latMin = rawLat - (latDeg * 100);
-        double calcLat = latDeg + (latMin / 60.0);
-        if (latNS == "S") calcLat = -calcLat;
-
-        double rawLon = lonStr.toDouble();
-        int lonDeg = (int)(rawLon / 100);
-        double lonMin = rawLon - (lonDeg * 100);
-        double calcLon = lonDeg + (lonMin / 60.0);
-        if (lonEW == "W") calcLon = -calcLon;
-
-        storeSatelliteFix(calcLat, calcLon, "NMEA-GGA");
+        double calcLat = 0.0;
+        double calcLon = 0.0;
+        if (convertModemLatLon(latStr.toDouble(), latNS, lonStr.toDouble(), lonEW,
+                               calcLat, calcLon)) {
+          storeSatelliteFix(calcLat, calcLon, "NMEA-GGA");
+        }
       }
     }
   }
@@ -1005,19 +1082,12 @@ void parseNMEASentence(const String& sentence) {
       String lonEW  = getField(sentence, ',', 6);
 
       if (latStr.length() > 0 && lonStr.length() > 0) {
-        double rawLat = latStr.toDouble();
-        int latDeg = (int)(rawLat / 100);
-        double latMin = rawLat - (latDeg * 100);
-        double calcLat = latDeg + (latMin / 60.0);
-        if (latNS == "S") calcLat = -calcLat;
-
-        double rawLon = lonStr.toDouble();
-        int lonDeg = (int)(rawLon / 100);
-        double lonMin = rawLon - (lonDeg * 100);
-        double calcLon = lonDeg + (lonMin / 60.0);
-        if (lonEW == "W") calcLon = -calcLon;
-
-        storeSatelliteFix(calcLat, calcLon, "NMEA-RMC");
+        double calcLat = 0.0;
+        double calcLon = 0.0;
+        if (convertModemLatLon(latStr.toDouble(), latNS, lonStr.toDouble(), lonEW,
+                               calcLat, calcLon)) {
+          storeSatelliteFix(calcLat, calcLon, "NMEA-RMC");
+        }
       }
     }
   }
@@ -1099,19 +1169,8 @@ bool queryA7670InternalGNSS(double& lat, double& lon) {
 
     if ((pNS == "N" || pNS == "S") && (pEW == "E" || pEW == "W") &&
         pLat.length() >= 4 && pLon.length() >= 4) {
-      double rawLat = pLat.toDouble();
-      int latDeg = (int)(rawLat / 100);
-      double latMin = rawLat - (latDeg * 100);
-      lat = latDeg + (latMin / 60.0);
-      if (pNS == "S") lat = -lat;
-
-      double rawLon = pLon.toDouble();
-      int lonDeg = (int)(rawLon / 100);
-      double lonMin = rawLon - (lonDeg * 100);
-      lon = lonDeg + (lonMin / 60.0);
-      if (pEW == "W") lon = -lon;
-
-      if (storeSatelliteFix(lat, lon, "CGNSSINFO")) {
+      if (convertModemLatLon(pLat.toDouble(), pNS, pLon.toDouble(), pEW, lat, lon) &&
+          storeSatelliteFix(lat, lon, "CGNSSINFO")) {
         return true;
       }
       // Invalid parse — do not overwrite a good cache.
@@ -1159,19 +1218,8 @@ bool queryA7670CGPSINFO(double& lat, double& lon) {
 
   if ((latNS == "N" || latNS == "S") && (lonEW == "E" || lonEW == "W") &&
       latStr.length() >= 4 && lonStr.length() >= 4) {
-    double rawLat = latStr.toDouble();
-    int latDeg = (int)(rawLat / 100);
-    double latMin = rawLat - (latDeg * 100);
-    lat = latDeg + (latMin / 60.0);
-    if (latNS == "S") lat = -lat;
-
-    double rawLon = lonStr.toDouble();
-    int lonDeg = (int)(rawLon / 100);
-    double lonMin = rawLon - (lonDeg * 100);
-    lon = lonDeg + (lonMin / 60.0);
-    if (lonEW == "W") lon = -lon;
-
-    if (storeSatelliteFix(lat, lon, "CGPSINFO")) {
+    if (convertModemLatLon(latStr.toDouble(), latNS, lonStr.toDouble(), lonEW, lat, lon) &&
+        storeSatelliteFix(lat, lon, "CGPSINFO")) {
       return true;
     }
   }
@@ -1220,16 +1268,13 @@ bool queryA7670CellularLBS(double& lat, double& lon) {
     double val2 = f2.toDouble();
 
     double cLat = 0.0, cLon = 0.0;
-    // Auto-detect which is lat and lon based on geographic bounds of Philippines (Lat 4-22, Lon 115-130)
+    // Auto-detect lat/lon order — PH bounds only (never accept Atlantic junk).
     if (val1 >= 4.0 && val1 <= 22.0 && val2 >= 115.0 && val2 <= 130.0) {
       cLat = val1;
       cLon = val2;
     } else if (val2 >= 4.0 && val2 <= 22.0 && val1 >= 115.0 && val1 <= 130.0) {
       cLat = val2;
       cLon = val1;
-    } else if (val1 != 0.0 && val2 != 0.0) {
-      cLat = val1;
-      cLon = val2;
     }
 
     if (isValidLatLon(cLat, cLon)) {
@@ -1252,6 +1297,35 @@ bool queryA7670CellularLBS(double& lat, double& lon) {
 }
 
 // Lightweight Online heartbeat — updates lastSeen without needing GPS.
+void loadSosCacheFromNvs() {
+  if (!sosPrefs.begin("sos", true)) {
+    Serial.println("[CONFIG] NVS SOS cache: open failed (read).");
+    return;
+  }
+  dynamicParentPhone = sosPrefs.getString("primary", "");
+  dynamicGuardianPhonesCsv = sosPrefs.getString("csv", "");
+  dynamicParentUid = sosPrefs.getString("parentUid", "");
+  dynamicConfigVersion = sosPrefs.getLong("cfgVer", 0);
+  sosPrefs.end();
+  Serial.printf("[CONFIG] NVS SOS cache: primary=%s csv=%s v=%ld\n",
+                dynamicParentPhone.length() ? maskPhoneForLog(dynamicParentPhone).c_str() : "(empty)",
+                dynamicGuardianPhonesCsv.length() ? "(set)" : "(empty)",
+                dynamicConfigVersion);
+}
+
+void saveSosCacheToNvs() {
+  if (!sosPrefs.begin("sos", false)) {
+    Serial.println("[CONFIG] NVS SOS cache: open failed (write).");
+    return;
+  }
+  sosPrefs.putString("primary", dynamicParentPhone);
+  sosPrefs.putString("csv", dynamicGuardianPhonesCsv);
+  sosPrefs.putString("parentUid", dynamicParentUid);
+  sosPrefs.putLong("cfgVer", dynamicConfigVersion);
+  sosPrefs.end();
+  Serial.println("[CONFIG] SOS recipients saved to NVS for offline button SOS.");
+}
+
 bool syncDeviceHeartbeatToFirestore() {
   Serial.println("[DEVICE SYNC] Heartbeat lastSeen → Firestore");
   String response;
@@ -1281,7 +1355,10 @@ bool syncDeviceHeartbeatToFirestore() {
 
   if (!sendATCommand("AT+HTTPINIT", response, 4000)) return false;
   sendATCommand("AT+HTTPSSL=1", response, 2000);
-  sendATCommand("AT+HTTPPARA=\"CID\",1", response, 2000);
+  // CID optional — ERROR is common with NETOPEN.
+  if (!sendATCommand("AT+HTTPPARA=\"CID\",1", response, 2000)) {
+    sendATCommand("AT+HTTPPARA=\"CID\",0", response, 2000);
+  }
   sendATCommand("AT+HTTPPARA=\"SSLCFG\",0", response, 2000);
   sendATCommand("AT+HTTPPARA=\"URL\",\"" + url + "\"", response, 2000);
   sendATCommand("AT+HTTPPARA=\"CONTENT\",\"application/json\"", response, 2000);
@@ -1290,9 +1367,201 @@ bool syncDeviceHeartbeatToFirestore() {
   delay(200);
   modemSerial.print(jsonBody);
   delay(500);
-  modemSerial.println("AT+HTTPACTION=2");
-  delay(1500);
+  // A7670: 5 = PATCH (2 is HEAD).
+  modemSerial.println("AT+HTTPACTION=5");
+  delay(2000);
   sendATCommand("AT+HTTPTERM", response, 2000);
+  return true;
+}
+
+// Wait for +HTTPACTION: <method>,<status>,<datalen>
+bool waitHttpActionResult(int expectedMethod, int& httpCode, int& dataLen,
+                          unsigned long timeoutMs) {
+  httpCode = -1;
+  dataLen = 0;
+  String atResp = "";
+  unsigned long start = millis();
+  while (millis() - start < timeoutMs) {
+    while (modemSerial.available()) {
+      atResp += (char)modemSerial.read();
+    }
+    int actionIdx = atResp.indexOf("+HTTPACTION:");
+    if (actionIdx != -1) {
+      int comma1 = atResp.indexOf(",", actionIdx);
+      int comma2 = (comma1 == -1) ? -1 : atResp.indexOf(",", comma1 + 1);
+      if (comma1 != -1 && comma2 != -1) {
+        int method = atResp.substring(actionIdx + 12, comma1).toInt();
+        httpCode = atResp.substring(comma1 + 1, comma2).toInt();
+        int endNum = comma2 + 1;
+        while (endNum < atResp.length() && isDigit(atResp.charAt(endNum))) endNum++;
+        dataLen = atResp.substring(comma2 + 1, endNum).toInt();
+        Serial.printf("[CONFIG] HTTP status: method=%d code=%d size=%d (expect method=%d)\n",
+                      method, httpCode, dataLen, expectedMethod);
+        return true;
+      }
+    }
+    delay(50);
+  }
+  Serial.println("[CONFIG] HTTP status: timeout waiting for +HTTPACTION");
+  return false;
+}
+
+// ACK only — NEVER write configurationVersion (that rolled parent updates back to v1).
+bool reportSosSyncStatus(const char* status) {
+  if (status == nullptr || status[0] == '\0') return false;
+  Serial.printf("[CONFIG] Reporting synchronizationStatus=%s (appliedVer=%ld)\n",
+                status, dynamicConfigVersion);
+  String response;
+  flushModemBuffer();
+
+  String rfcTimestamp = getNetworkTimeRFC3339();
+  String jsonBody = "{\"fields\":{";
+  jsonBody += "\"synchronizationStatus\":{\"stringValue\":\"";
+  jsonBody += status;
+  jsonBody += "\"},";
+  jsonBody += "\"configSyncedAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
+  jsonBody += "\"appliedAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
+  jsonBody += "\"configSyncedVersion\":{\"integerValue\":\"" + String(dynamicConfigVersion) + "\"},";
+  jsonBody += "\"appliedConfigurationVersion\":{\"integerValue\":\"" + String(dynamicConfigVersion) + "\"},";
+  jsonBody += "\"deviceId\":{\"stringValue\":\"" + String(DEVICE_ID) + "\"},";
+  jsonBody += "\"updatedAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"}";
+  jsonBody += "}}";
+
+  String url = "https://firestore.googleapis.com/v1/projects/";
+  url += FIREBASE_PROJECT_ID;
+  url += "/databases/%28default%29/documents/devices/";
+  url += DEVICE_ID;
+  url += "?updateMask.fieldPaths=synchronizationStatus";
+  url += "&updateMask.fieldPaths=configSyncedAt";
+  url += "&updateMask.fieldPaths=appliedAt";
+  url += "&updateMask.fieldPaths=configSyncedVersion";
+  url += "&updateMask.fieldPaths=appliedConfigurationVersion";
+  url += "&updateMask.fieldPaths=deviceId";
+  url += "&updateMask.fieldPaths=updatedAt&key=";
+  url += FIREBASE_API_KEY;
+
+  sendATCommand("AT+HTTPTERM", response, 2000);
+  delay(150);
+  sendATCommand("AT+CSSLCFG=\"authmode\",0,0", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"sslversion\",0,4", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"ignorelocaltime\",0,1", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"enableSNI\",0,1", response, 2000);
+
+  if (!sendATCommand("AT+HTTPINIT", response, 4000)) {
+    Serial.println("[CONFIG] SYNC ACK HTTPINIT failed.");
+    return false;
+  }
+  sendATCommand("AT+HTTPSSL=1", response, 2000);
+  if (!sendATCommand("AT+HTTPPARA=\"CID\",1", response, 2000)) {
+    if (!sendATCommand("AT+HTTPPARA=\"CID\",0", response, 2000)) {
+      Serial.println("[CONFIG] CID skipped for sync ACK");
+    }
+  }
+  sendATCommand("AT+HTTPPARA=\"SSLCFG\",0", response, 2000);
+  sendATCommand("AT+HTTPPARA=\"URL\",\"" + url + "\"", response, 2000);
+  sendATCommand("AT+HTTPPARA=\"CONTENT\",\"application/json\"", response, 2000);
+
+  modemSerial.println("AT+HTTPDATA=" + String(jsonBody.length()) + ",10000");
+  delay(200);
+  modemSerial.print(jsonBody);
+  delay(400);
+  modemSerial.println("AT+HTTPACTION=5");
+  int httpCode = -1;
+  int dataLen = 0;
+  bool got = waitHttpActionResult(5, httpCode, dataLen, 20000UL);
+  sendATCommand("AT+HTTPTERM", response, 2000);
+  if (!got || (httpCode != 200 && httpCode != 201)) {
+    Serial.printf("[CONFIG] Sync ACK failed. Modem error / HTTP %d. Keeping local apply if any.\n",
+                  httpCode);
+    return false;
+  }
+  Serial.printf("[CONFIG] %s acknowledgment confirmed.\n", status);
+  return true;
+}
+
+bool applySosConfigAtomic(long remoteVer, const String& primary,
+                          const String& secondary, const String& parentUid,
+                          bool forceApply) {
+  Serial.printf("[CONFIG] Local version: %ld\n", dynamicConfigVersion);
+  Serial.printf("[CONFIG] Remote version: %ld\n", remoteVer);
+
+  String newCsv = "";
+  if (primary.length() > 0) {
+    newCsv = primary;
+    if (secondary.length() > 0 && secondary != primary) {
+      newCsv += ",";
+      newCsv += secondary;
+    }
+  }
+
+  // Firestore (parent app) is authoritative for version + numbers.
+  // Never invent local versions when remoteVer==0 — that made ESP32 skip
+  // newer parent updates (local 7 vs remote 5).
+  const bool versionSame = (remoteVer > 0 && remoteVer == dynamicConfigVersion);
+  const bool phonesChanged =
+      (primary != dynamicParentPhone) || (newCsv != dynamicGuardianPhonesCsv);
+
+  if (!forceApply && versionSame && !phonesChanged) {
+    // Already applied — do NOT PATCH SYNCED every poll (wastes cellular/modem time).
+    Serial.println("[CONFIG] Already on latest configuration.");
+    return true;
+  }
+  if (!forceApply && remoteVer <= 0 && !phonesChanged) {
+    Serial.println("[CONFIG] Remote has no configurationVersion and phones unchanged.");
+    return true;
+  }
+  if (remoteVer > 0 && remoteVer != dynamicConfigVersion) {
+    Serial.println("[CONFIG] New configuration detected.");
+  } else if (forceApply || phonesChanged) {
+    Serial.println("[CONFIG] Applying configuration (force/phone change).");
+  }
+
+  Serial.println("[CONFIG] Validating primary recipient...");
+  if (primary.length() == 0) {
+    Serial.println("[CONFIG] Primary validation FAIL — empty. Keeping last verified configuration.");
+    reportSosSyncStatus("FAILED");
+    return false;
+  }
+  Serial.printf("[CONFIG] Validating primary recipient... OK %s\n",
+                maskPhoneForLog(primary).c_str());
+  if (secondary.length() > 0) {
+    Serial.printf("[CONFIG] Validating secondary recipient... OK %s\n",
+                  maskPhoneForLog(secondary).c_str());
+  } else {
+    Serial.println("[CONFIG] Secondary recipient: none (removed/cleared).");
+  }
+
+  // Adopt remote version when present. Legacy docs without a version stay at
+  // local ver (or 1) — never bump past Firestore with a phantom local version.
+  const long applyVer = (remoteVer > 0)
+                            ? remoteVer
+                            : ((dynamicConfigVersion > 0) ? dynamicConfigVersion : 1L);
+  Serial.println("[CONFIG] Saving configuration to NVS...");
+  if (!sosPrefs.begin("sos", false)) {
+    Serial.println("[CONFIG] NVS save FAIL — keeping last verified configuration.");
+    reportSosSyncStatus("FAILED");
+    return false;
+  }
+  sosPrefs.putString("primary", primary);
+  sosPrefs.putString("csv", newCsv);
+  sosPrefs.putString("parentUid", parentUid.length() ? parentUid : dynamicParentUid);
+  sosPrefs.putLong("cfgVer", applyVer);
+  sosPrefs.end();
+
+  // Atomic RAM replace only after NVS confirmed.
+  dynamicParentPhone = primary;
+  dynamicGuardianPhonesCsv = newCsv;
+  dynamicConfigVersion = applyVer;
+  if (parentUid.length() > 0) dynamicParentUid = parentUid;
+
+  Serial.println("[CONFIG] Configuration persisted to NVS.");
+  Serial.println("[CONFIG] Active recipients updated successfully.");
+  Serial.printf("[CONFIG] Applied configuration version: %ld\n", dynamicConfigVersion);
+  if (!reportSosSyncStatus("SYNCED")) {
+    Serial.println("[CONFIG] Local apply OK but Firestore SYNCED ACK failed.");
+  } else {
+    Serial.printf("[CONFIG] Synchronization confirmed: version %ld\n", dynamicConfigVersion);
+  }
   return true;
 }
 
@@ -1829,6 +2098,109 @@ bool triggerFirebaseAlert(double lat, double lon, const String& triggerType) {
 
 
 // Configures modem SMS subsystem (Text mode, GSM charset, SMS parameters, URC notifications)
+// Wait until CS/EPS registration is home (1) or roaming (5). Empty SMSC + not
+// registered is the usual reason +CMGS "succeeds" but the handset never gets SMS.
+bool ensureCellularRegisteredForSms(unsigned long timeoutMs) {
+  String response;
+  unsigned long start = millis();
+  int attempt = 0;
+  while (millis() - start < timeoutMs) {
+    attempt++;
+    bool cregOk = false;
+    bool ceregOk = false;
+    if (sendATCommand("AT+CREG?", response, 2000)) {
+      // +CREG: <n>,<stat>  stat 1=home 5=roaming
+      int c = response.indexOf("+CREG:");
+      if (c != -1) {
+        int comma = response.indexOf(',', c);
+        if (comma != -1) {
+          int stat = response.substring(comma + 1).toInt();
+          cregOk = (stat == 1 || stat == 5);
+          Serial.printf("[SMS] CREG stat=%d (%s)\n",
+                        stat, cregOk ? "registered" : "not registered");
+        }
+      }
+    }
+    if (sendATCommand("AT+CEREG?", response, 2000)) {
+      int c = response.indexOf("+CEREG:");
+      if (c != -1) {
+        int comma = response.indexOf(',', c);
+        if (comma != -1) {
+          int stat = response.substring(comma + 1).toInt();
+          ceregOk = (stat == 1 || stat == 5);
+          Serial.printf("[SMS] CEREG stat=%d (%s)\n",
+                        stat, ceregOk ? "registered" : "not registered");
+        }
+      }
+    }
+    if (cregOk || ceregOk) {
+      sendATCommand("AT+CSQ", response, 1500);
+      Serial.printf("[SMS] Network ready for SMS. CSQ: %s\n",
+                    response.length() ? response.c_str() : "<empty>");
+      return true;
+    }
+    if (attempt == 1 || (attempt % 4) == 0) {
+      Serial.printf("[SMS] Waiting for cellular registration… (%lu ms)\n",
+                    millis() - start);
+    }
+    delay(1500);
+  }
+  Serial.println("[SMS] WARNING: Not registered on network — SMS may not reach handset.");
+  return false;
+}
+
+// If AT+CSCA? is empty, set a PH carrier SMSC from IMSI. Without SMSC the modem
+// can still return +CMGS:N while the message never leaves the network.
+bool ensureSmscConfigured() {
+  String response;
+  if (sendATCommand("AT+CSCA?", response, 2500)) {
+    int q1 = response.indexOf('"');
+    int q2 = (q1 == -1) ? -1 : response.indexOf('"', q1 + 1);
+    if (q1 != -1 && q2 > q1 + 5) {
+      String existing = response.substring(q1 + 1, q2);
+      existing.trim();
+      if (existing.length() >= 10) {
+        Serial.printf("[SMS] SMSC present: %s\n", maskPhoneForLog(existing).c_str());
+        return true;
+      }
+    }
+  }
+
+  String smsc = "+639170000130";  // Globe / TM default
+  String carrier = "Globe/TM";
+  String imsiResp;
+  if (sendATCommand("AT+CIMI", imsiResp, 2500)) {
+    String digits = "";
+    for (int i = 0; i < imsiResp.length(); i++) {
+      if (isDigit(imsiResp.charAt(i))) digits += imsiResp.charAt(i);
+    }
+    if (digits.startsWith("51502")) {
+      smsc = "+639170000130";
+      carrier = "Globe/TM";
+    } else if (digits.startsWith("51503") || digits.startsWith("51505")) {
+      smsc = "+639200001301";
+      carrier = "Smart/TNT";
+    } else if (digits.startsWith("51518") || digits.startsWith("51566")) {
+      smsc = "+639917000030";
+      carrier = "DITO";
+    }
+  }
+
+  Serial.printf("[SMS] SMSC empty — setting %s SMSC %s\n",
+                carrier.c_str(), maskPhoneForLog(smsc).c_str());
+  String cmd = "AT+CSCA=\"" + smsc + "\",145";
+  if (!sendATCommand(cmd, response, 4000)) {
+    Serial.printf("[SMS] Failed to set SMSC: %s\n",
+                  response.length() ? response.c_str() : "<empty>");
+    Serial.println("[SMS] Put this SIM in a phone, send any SMS, then reinsert.");
+    return false;
+  }
+  sendATCommand("AT+CSCA?", response, 2500);
+  Serial.printf("[SMS] SMSC after set: %s\n",
+                response.length() ? response.c_str() : "<empty>");
+  return true;
+}
+
 bool setupSMS() {
   Serial.println("[SMS] Initializing SMS subsystem on A7670 modem...");
   String response;
@@ -1846,11 +2218,7 @@ bool setupSMS() {
   sendATCommand("AT+CGSMS=1", response, 2000);
   Serial.printf("[SMS] CGSMS (1=CS preferred): %s\n", response.c_str());
 
-  sendATCommand("AT+CSCA?", response, 2000);
-  Serial.printf("[SMS] SMSC: %s\n", response.c_str());
-  if (response.indexOf("+CSCA:") == -1 || response.indexOf("\"\"") != -1) {
-    Serial.println("[SMS] WARNING: SMSC empty/unknown. Put this SIM in a phone, send any SMS, reinsert.");
-  }
+  ensureSmscConfigured();
 
   // CNMI often returns "Operation not allowed" on this module — skip it.
   Serial.println("[SMS] SMS subsystem configured (fast CS SMS, no delivery-report wait).");
@@ -1948,29 +2316,10 @@ int collectConfiguredSmsRecipients(String* outRecipients, int maxRecipients) {
   const int hardCap = maxRecipients < 2 ? maxRecipients : 2;
   int recipientCount = 0;
 
-  auto isBlockedSosNumber = [&](const String& intlOrLocal) -> bool {
-    String d = intlOrLocal;
-    d.replace("+", "");
-    d.replace(" ", "");
-    d.replace("-", "");
-    // Legacy demo / device SIM — never SOS recipients.
-    if (d.endsWith("9568165326") || d.indexOf("9568165326") >= 0) return true;
-    if (d.endsWith("9129457063") || d.indexOf("9129457063") >= 0) return true;
-    return false;
-  };
-
   auto addUniqueRecipient = [&](const String& rawNum) {
     if (recipientCount >= hardCap) return;
-    if (isBlockedSosNumber(rawNum)) {
-      Serial.printf("[SMS] Blocked non-SOS number skipped: %s\n", maskPhoneForLog(rawNum).c_str());
-      return;
-    }
     String formatted = formatPhoneNumberForSMS(rawNum);
     formatted.trim();
-    if (isBlockedSosNumber(formatted)) {
-      Serial.printf("[SMS] Blocked non-SOS number skipped: %s\n", maskPhoneForLog(formatted).c_str());
-      return;
-    }
     if (!isValidPhMobileIntl(formatted)) {
       if (formatted.length() > 0) {
         Serial.printf("[SMS] Skipping invalid PH mobile candidate: %s\n", maskPhoneForLog(formatted).c_str());
@@ -2230,30 +2579,33 @@ SmsOutcome sendSMSViaModem(const String& recipient, const String& message, int s
 }
 
 bool sendSMSViaModemWithFallbacks(const String& recipientIntl, const String& message, bool primed) {
-  // Try +63 first (avoids the A7670/Smart "+CMS ERROR after MR" path we saw on 09…),
-  // then local 09…, then CS-only.
+  // Smart/TNT on LTE-only often rejects CS SMS (+CMGS then +CMS ERROR). Try CS
+  // first, then PS/IMS SMS (CGSMS=2/3), with +63 and local 09 formats.
   String destLocal = formatPhoneNumberLocalPH(recipientIntl);
-  Serial.printf("[SMS] Send +63 -> %s\n", maskPhoneForLog(recipientIntl).c_str());
-  SmsOutcome outcome = sendSMSViaModem(recipientIntl, message, 1, primed);
-  if (outcome == SMS_OUTCOME_SUBMITTED || outcome == SMS_OUTCOME_DELIVERED) {
-    lastSmsOutcome = outcome;
-    return true;
-  }
-  delay(300);
-  flushModemBuffer();
-  Serial.printf("[SMS] Retry 09 -> %s\n", maskPhoneForLog(destLocal).c_str());
-  outcome = sendSMSViaModem(destLocal, message, 1, false);
-  if (outcome == SMS_OUTCOME_SUBMITTED || outcome == SMS_OUTCOME_DELIVERED) {
-    lastSmsOutcome = outcome;
-    return true;
-  }
-  delay(300);
-  flushModemBuffer();
-  Serial.printf("[SMS] Retry +63 CS-only -> %s\n", maskPhoneForLog(recipientIntl).c_str());
-  outcome = sendSMSViaModem(recipientIntl, message, 0, false);
-  if (outcome == SMS_OUTCOME_SUBMITTED || outcome == SMS_OUTCOME_DELIVERED) {
-    lastSmsOutcome = outcome;
-    return true;
+  const int domains[] = {1, 0, 2, 3};  // CS pref, CS only, PS pref, PS only
+  const char* domainNames[] = {"CS-pref", "CS-only", "PS-pref", "PS-only"};
+
+  for (int d = 0; d < 4; d++) {
+    const bool usePrimed = (d == 0) ? primed : false;
+    Serial.printf("[SMS] Send +63 %s -> %s\n",
+                  domainNames[d], maskPhoneForLog(recipientIntl).c_str());
+    SmsOutcome outcome =
+        sendSMSViaModem(recipientIntl, message, domains[d], usePrimed);
+    if (outcome == SMS_OUTCOME_SUBMITTED || outcome == SMS_OUTCOME_DELIVERED) {
+      lastSmsOutcome = outcome;
+      return true;
+    }
+    delay(350);
+    flushModemBuffer();
+    Serial.printf("[SMS] Retry 09 %s -> %s\n",
+                  domainNames[d], maskPhoneForLog(destLocal).c_str());
+    outcome = sendSMSViaModem(destLocal, message, domains[d], false);
+    if (outcome == SMS_OUTCOME_SUBMITTED || outcome == SMS_OUTCOME_DELIVERED) {
+      lastSmsOutcome = outcome;
+      return true;
+    }
+    delay(350);
+    flushModemBuffer();
   }
   lastSmsOutcome = SMS_OUTCOME_FAIL;
   return false;
@@ -2262,20 +2614,10 @@ bool sendSMSViaModemWithFallbacks(const String& recipientIntl, const String& mes
 // Emergency SMS: clear alert + optional validated coords/Maps, kept in ONE GSM-7 segment.
 // Long multi-part bodies (~200+ chars) previously caused silent non-delivery on PH CS SMS.
 bool sendSMSAlert(double lat, double lon, const String& triggerType) {
-  Serial.println("\n[SMS] Emergency SMS dispatch...");
-
-  // Modem must be awake and SIM ready after I2S pause (voice HELP shares DTR/RI).
-  ensureModemResponsive("before emergency SMS");
-  ensureSimReadyForSms();
-  // Re-apply text-mode SMS params after I2S pin reclaim — blank AT responses otherwise.
-  setupSMS();
-  {
-    String reg;
-    sendATCommand("AT+CREG?", reg, 1500);
-    Serial.printf("[SMS] Network CREG: %s\n", reg.length() ? reg.c_str() : "<empty>");
-    sendATCommand("AT+CSQ", reg, 1500);
-    Serial.printf("[SMS] Signal CSQ: %s\n", reg.length() ? reg.c_str() : "<empty>");
-  }
+  static uint32_t sosEventSeq = 0;
+  const uint32_t sosEventId = ++sosEventSeq;
+  Serial.printf("\n[SMS][STAGE1] Emergency SMS dispatch eventId=%lu device=%s trigger=%s\n",
+                (unsigned long)sosEventId, DEVICE_ID, triggerType.c_str());
 
   // HELP/SOS only — never send routine GPS/location-update SMS to guardians.
   if (triggerType.endsWith("_update")) {
@@ -2283,9 +2625,32 @@ bool sendSMSAlert(double lat, double lon, const String& triggerType) {
     return false;
   }
 
+  // Modem must be awake and SIM ready after I2S pause (voice HELP shares DTR/RI).
+  ensureModemResponsive("before emergency SMS");
+  Serial.printf("[SMS][STAGE2] Recipients source: primary=%s csv=%s cfgVer=%ld\n",
+                dynamicParentPhone.length() ? maskPhoneForLog(dynamicParentPhone).c_str() : "(empty)",
+                dynamicGuardianPhonesCsv.length() ? "(set)" : "(empty)",
+                dynamicConfigVersion);
+  if (!ensureSimReadyForSms()) {
+    lastSmsSubmissionStatus = "failed_sim_not_ready";
+    Serial.printf("[SMS][STAGE5] eventId=%lu RESULT=FAIL reason=sim_not_ready\n",
+                  (unsigned long)sosEventId);
+    return false;
+  }
+  // Re-apply text-mode SMS params after I2S pin reclaim — blank AT responses otherwise.
+  setupSMS();
+  ensureCellularRegisteredForSms(45000UL);
+  {
+    String reg;
+    sendATCommand("AT+CREG?", reg, 1500);
+    Serial.printf("[SMS][STAGE3] Network CREG: %s\n", reg.length() ? reg.c_str() : "<empty>");
+    sendATCommand("AT+CSQ", reg, 1500);
+    Serial.printf("[SMS][STAGE3] Signal CSQ: %s\n", reg.length() ? reg.c_str() : "<empty>");
+  }
+
   // If RAM cache is empty, try one quick Firestore pull before giving up.
   if (dynamicParentPhone.length() == 0 && dynamicGuardianPhonesCsv.length() == 0) {
-    Serial.println("[SMS] No cached SOS recipients — fetching device config once...");
+    Serial.println("[SMS][STAGE2] No cached SOS recipients — fetching device config once...");
     fetchDeviceConfig();
   }
 
@@ -2293,12 +2658,16 @@ bool sendSMSAlert(double lat, double lon, const String& triggerType) {
   int recipientCount = collectConfiguredSmsRecipients(recipients, 12);
 
   if (recipientCount == 0) {
-    Serial.println("[SMS] No guardian numbers — SMS not sent.");
+    Serial.println("[SMS][STAGE2] No guardian numbers — SMS not sent.");
     Serial.println("[SMS] Fix: Parent App → Devices → SOS SMS → Save primary number,");
     Serial.println("[SMS] then wait for device online / config sync, or Serial: CFGSYNC");
     lastSmsSubmissionStatus = "failed_no_recipients";
+    Serial.printf("[SMS][STAGE5] eventId=%lu RESULT=FAIL reason=no_recipients\n",
+                  (unsigned long)sosEventId);
     return false;
   }
+  Serial.printf("[SMS][STAGE2] eventId=%lu will submit to %d recipient(s)\n",
+                (unsigned long)sosEventId, recipientCount);
 
   // Use fetched lat/lon only — never fabricate coords or Manila placeholders.
   double smsLat = lat;
@@ -2314,33 +2683,41 @@ bool sendSMSAlert(double lat, double lon, const String& triggerType) {
                 smsLat, smsLon,
                 globalLocationSource.length() ? globalLocationSource.c_str() : "none");
 
-  // Restore the earlier body that actually reached handsets before the new
-  // LILYGO flash. No maps URL / no "SAFEWALK SOS! HELP from ..." template —
-  // that version showed +CMGS with CMS quirk and stopped arriving.
-  String shortMsg = "HELP request detected. Check Safewalk app now.";
+  // Short GSM-7 body only. Maps URLs caused +CMGS then +CMS ERROR on Smart/TNT
+  // LTE (A7670E-FASE) — guardians open location in the Safewalk app alert instead.
+  String childName = (dynamicStudentName.length() > 0) ? dynamicStudentName : "Child";
+  if (childName.length() > 12) childName = childName.substring(0, 12);
+  String shortMsg = "HELP! ";
+  shortMsg += childName;
+  shortMsg += ". Check Safewalk app.";
   if (isValidLatLon(smsLat, smsLon)) {
     shortMsg += " ";
-    shortMsg += String(smsLat, 6);
+    shortMsg += String(smsLat, 5);
     shortMsg += ",";
-    shortMsg += String(smsLon, 6);
+    shortMsg += String(smsLon, 5);
   }
-  if (shortMsg.length() > 140) shortMsg = shortMsg.substring(0, 140);
+  if (shortMsg.length() > 160) shortMsg = shortMsg.substring(0, 160);
 
-  Serial.printf("[SMS] %d device SOS recipient(s). Msg (%u chars)\n",
-                recipientCount, (unsigned)shortMsg.length());
-  Serial.println(shortMsg);
+  Serial.printf("[SOS] Configured recipients: %d\n", recipientCount);
+  Serial.printf("[SMS] Msg (%u chars): %s\n", (unsigned)shortMsg.length(), shortMsg.c_str());
 
   bool anySuccess = false;
   for (int r = 0; r < recipientCount; r++) {
-    Serial.printf("[SMS] Guardian %d/%d %s\n",
-                  r + 1, recipientCount, maskPhoneForLog(recipients[r]).c_str());
+    const char* role = (r == 0) ? "primary" : "secondary";
+    Serial.printf("[SMS][STAGE4] eventId=%lu %s %d/%d %s\n",
+                  (unsigned long)sosEventId, role, r + 1, recipientCount,
+                  maskPhoneForLog(recipients[r]).c_str());
     const bool primed = false;
     bool ok = sendSMSViaModemWithFallbacks(recipients[r], shortMsg, primed);
     if (ok) {
       anySuccess = true;
-      Serial.printf("[SMS] Guardian %d: submission OK (not delivery proof)\n", r + 1);
+      Serial.printf("[SMS] %s submission result: SUBMITTED_TO_CARRIER\n", role);
+      Serial.printf("[SMS][STAGE5] eventId=%lu %s RESULT=SUBMITTED_TO_CARRIER (not handset delivery proof)\n",
+                    (unsigned long)sosEventId, role);
     } else {
-      Serial.printf("[SMS] Guardian %d: submission FAIL\n", r + 1);
+      Serial.printf("[SMS] %s submission result: FAIL\n", role);
+      Serial.printf("[SMS][STAGE5] eventId=%lu %s RESULT=FAIL modem_rejected_or_timeout\n",
+                    (unsigned long)sosEventId, role);
       logSmsDiagnostics();
     }
     if (r + 1 < recipientCount) {
@@ -2369,8 +2746,18 @@ bool runManualSmsTest(int recipientIndex) {
     return false;
   }
 
-  // Refresh guardians if possible; keep cached numbers if HTTP fails.
-  fetchDeviceConfig();
+  // Prefer cached recipients for TESTSMS — do not burn registration wait on HTTP.
+  if (dynamicParentPhone.length() == 0 && dynamicGuardianPhonesCsv.length() == 0) {
+    fetchDeviceConfig();
+  }
+
+  if (!ensureSimReadyForSms()) {
+    Serial.println("[SMS] TESTSMS aborted: SIM not READY.");
+    recoverMicrophoneListening();
+    return false;
+  }
+  setupSMS();
+  ensureCellularRegisteredForSms(45000UL);
 
   String recipients[12];
   int recipientCount = collectConfiguredSmsRecipients(recipients, 12);
@@ -2567,6 +2954,49 @@ double parseJsonDoubleField(const String& json, const String& fieldName) {
   return 0.0;
 }
 
+long parseJsonIntegerField(const String& json, const String& fieldName) {
+  // Exact key match — avoid matching longer names that contain fieldName.
+  const String key = "\"" + fieldName + "\"";
+  int fieldIndex = -1;
+  int searchFrom = 0;
+  while (searchFrom < (int)json.length()) {
+    int found = json.indexOf(key, searchFrom);
+    if (found == -1) break;
+    // Require a non-letter before the opening quote (or start) so we do not
+    // latch onto suffixes inside longer keys.
+    const char prev = (found > 0) ? json.charAt(found - 1) : '\0';
+    const bool prevOk = (found == 0) ||
+        !((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+          (prev >= '0' && prev <= '9') || prev == '_');
+    if (prevOk) {
+      fieldIndex = found;
+      break;
+    }
+    searchFrom = found + 1;
+  }
+  if (fieldIndex == -1) return 0;
+
+  const int windowEnd = min((int)json.length(), fieldIndex + (int)key.length() + 96);
+  const String window = json.substring(fieldIndex, windowEnd);
+  int valIdx = window.indexOf("integerValue");
+  if (valIdx == -1) valIdx = window.indexOf("Value\"");
+  if (valIdx == -1) return 0;
+  int start = window.indexOf(':', valIdx);
+  if (start == -1) return 0;
+  start++;
+  while (start < (int)window.length() &&
+         (window.charAt(start) == ' ' || window.charAt(start) == '\"')) {
+    start++;
+  }
+  int end = start;
+  while (end < (int)window.length() &&
+         (isDigit(window.charAt(end)) || window.charAt(end) == '-')) {
+    end++;
+  }
+  if (end > start) return window.substring(start, end).toInt();
+  return 0;
+}
+
 // Returns the stringValue, or every stringValue inside an arrayValue, for one Firestore field.
 // Accepts a CSV string or a list such as guardianPhones / additionalGuardians.
 String parseFirestorePhoneList(const String& json, const String& fieldName) {
@@ -2685,8 +3115,8 @@ bool autoRegisterDeviceInFirestore() {
   modemSerial.print(jsonBody);
   delay(500);
 
-  // Send PATCH (method 2)
-  modemSerial.println("AT+HTTPACTION=2");
+  // A7670: 5 = PATCH (2 is HEAD).
+  modemSerial.println("AT+HTTPACTION=5");
   delay(2000);
   sendATCommand("AT+HTTPTERM", response, 2000);
   Serial.println("[CONFIG] Auto-registration uploaded to Firestore.");
@@ -2747,15 +3177,18 @@ String getNetworkTimeRFC3339() {
 }
 
 // Dynamically queries Firestore to fetch the student/parent linking config associated with this deviceId
-bool fetchDeviceConfig() {
+bool fetchDeviceConfig(bool forceApply) {
   Serial.println("[CONFIG] Fetching device registration config from Firestore...");
   String response;
 
   if (!ensureAppNetwork()) {
-    Serial.println("[CONFIG] Packet data unavailable — cannot read Firestore guardians.");
+    Serial.println("[CONFIG] Configuration retrieval failed — packet data unavailable.");
     Serial.printf("[CONFIG] Cached recipients still in RAM: parent=%s guardians=%s\n",
                   dynamicParentPhone.length() ? "(set)" : "(empty)",
                   dynamicGuardianPhonesCsv.length() ? "(set)" : "(empty)");
+    Serial.println("[CONFIG] Keeping last verified configuration.");
+    Serial.println("[CONFIG] Synchronization status: OFFLINE");
+    reportSosSyncStatus("OFFLINE");
     return false;
   }
 
@@ -2792,7 +3225,12 @@ bool fetchDeviceConfig() {
     Serial.println("[CONFIG] AT+HTTPINIT OK");
 
     sendATCommand("AT+HTTPSSL=1", response, 3000);
-    sendATCommand("AT+HTTPPARA=\"CID\",1", response, 3000);
+    // CID optional — CID ERROR is common with NETOPEN and previously caused 706.
+    if (!sendATCommand("AT+HTTPPARA=\"CID\",1", response, 3000)) {
+      if (!sendATCommand("AT+HTTPPARA=\"CID\",0", response, 3000)) {
+        Serial.println("[CONFIG] CID skipped — continuing with URL/SSL only");
+      }
+    }
     sendATCommand("AT+HTTPPARA=\"SSLCFG\",0", response, 3000);
 
     if (!sendATCommand("AT+HTTPPARA=\"URL\",\"" + url + "\"", response, 5000)) {
@@ -2803,47 +3241,18 @@ bool fetchDeviceConfig() {
 
     modemSerial.println("AT+HTTPACTION=0");
 
-    unsigned long start = millis();
-    String atResp = "";
-    bool gotAction = false;
     int responseCode = -1;
     int dataSize = 0;
-
-    while (millis() - start < 45000) {
-      while (modemSerial.available()) {
-        char c = modemSerial.read();
-        atResp += c;
-      }
-      int actionIdx = atResp.indexOf("+HTTPACTION:");
-      if (actionIdx != -1) {
-        int comma1 = atResp.indexOf(",", actionIdx);
-        int comma2 = comma1 == -1 ? -1 : atResp.indexOf(",", comma1 + 1);
-        if (comma1 != -1 && comma2 != -1) {
-          responseCode = atResp.substring(comma1 + 1, comma2).toInt();
-          int endNum = comma2 + 1;
-          while (endNum < atResp.length() && isDigit(atResp.charAt(endNum))) endNum++;
-          dataSize = atResp.substring(comma2 + 1, endNum).toInt();
-          gotAction = true;
-          break;
-        }
-      }
-      bool commandError = atResp.indexOf("+CME ERROR") != -1 || atResp.indexOf("\r\nERROR") != -1 || atResp.indexOf("\nERROR") != -1;
-      if (commandError && (millis() - start) > 1500) {
-        break;
-      }
-      delay(50);
-    }
+    bool gotAction = waitHttpActionResult(0, responseCode, dataSize, 45000UL);
 
     if (!gotAction || responseCode != 200 || dataSize <= 0) {
-      String preview = atResp;
-      preview.replace("\r", " ");
-      preview.replace("\n", " ");
-      if (preview.length() > 180) preview = preview.substring(0, 180);
-      Serial.printf("[CONFIG] HTTP GET failed (attempt %d). Code: %d, Size: %d. Modem: %s\n",
-                    attempt, responseCode, dataSize, preview.c_str());
+      Serial.printf("[CONFIG] Configuration retrieval failed (attempt %d).\n", attempt);
+      Serial.printf("[CONFIG] HTTP status: %d size=%d\n", responseCode, dataSize);
+      Serial.println("[CONFIG] Keeping last verified configuration.");
       sendATCommand("AT+HTTPTERM", response, 3000);
       if (responseCode == 404) {
         autoRegisterDeviceInFirestore();
+        reportSosSyncStatus("FAILED");
         return false;
       }
       continue;
@@ -2851,7 +3260,7 @@ bool fetchDeviceConfig() {
 
     modemSerial.println("AT+HTTPREAD=0," + String(dataSize));
 
-    start = millis();
+    unsigned long start = millis();
     String httpData = "";
     while (millis() - start < 12000) {
       while (modemSerial.available()) {
@@ -2882,6 +3291,14 @@ bool fetchDeviceConfig() {
 
     sendATCommand("AT+HTTPTERM", response, 3000);
 
+    String docDeviceId = parseJsonStringField(httpData, "deviceId");
+    if (docDeviceId.length() > 0 && docDeviceId != String(DEVICE_ID)) {
+      Serial.printf("[CONFIG] Device ID mismatch remote=%s local=%s — rejecting.\n",
+                    docDeviceId.c_str(), DEVICE_ID);
+      reportSosSyncStatus("FAILED");
+      return false;
+    }
+
     String parsedParentUid = parseJsonStringField(httpData, "parentUid");
     // SOS form fields ONLY — never parentPhone / phoneNumber (account or device SIM).
     String parsedParentPhone = parseFirestorePhoneList(httpData, "primaryEmergencyMobile");
@@ -2897,59 +3314,38 @@ bool fetchDeviceConfig() {
       parsedSecondary =
           parseFirestorePhoneList(httpData, "secondaryGuardianMobileNumber");
     }
-    // Rebuild CSV from SOS form fields ONLY (primary + optional secondary).
-    // Never trust a stale multi-number guardianPhonesCsv / legacy arrays.
-    String parsedGuardianCsv = "";
-    if (parsedParentPhone.length() > 0) {
-      parsedGuardianCsv = parsedParentPhone;
+    // If secondary fields are present but empty, keep secondary cleared (removal).
+    // Do not fall back to stale multi-number guardianPhonesCsv when SOS fields exist.
+    bool sawSosPrimary = httpData.indexOf("\"parentPhoneNumber\"") != -1 ||
+        httpData.indexOf("\"primaryEmergencyMobile\"") != -1 ||
+        httpData.indexOf("\"guardianMobileNumber\"") != -1;
+    bool sawSosSecondary = httpData.indexOf("\"secondaryEmergencyMobile\"") != -1 ||
+        httpData.indexOf("\"secondaryGuardianMobileNumber\"") != -1;
+    if (!sawSosPrimary && !sawSosSecondary && parsedParentPhone.length() == 0) {
+      String csvFallback = resolveGuardianPhonesCsv(httpData);
+      if (csvFallback.length() > 0) {
+        int comma = csvFallback.indexOf(',');
+        if (comma == -1) {
+          parsedParentPhone = csvFallback;
+        } else {
+          parsedParentPhone = csvFallback.substring(0, comma);
+          parsedSecondary = csvFallback.substring(comma + 1);
+        }
+      }
     }
-    if (parsedSecondary.length() > 0 &&
-        parsedSecondary != parsedParentPhone) {
-      if (parsedGuardianCsv.length() > 0) parsedGuardianCsv += ",";
-      parsedGuardianCsv += parsedSecondary;
-    }
-    if (parsedGuardianCsv.length() == 0) {
-      // Last resort: CSV from Parent app SOS save (already primary[,secondary]).
-      parsedGuardianCsv = resolveGuardianPhonesCsv(httpData);
-    }
+
     String parsedStudentUid = parseJsonStringField(httpData, "studentUid");
     String parsedStudentName = parseJsonStringField(httpData, "studentName");
     if (parsedStudentName.length() == 0) {
       parsedStudentName = parseJsonStringField(httpData, "childName");
     }
     String parsedDeviceName = parseJsonStringField(httpData, "deviceName");
-
-    if (parsedParentUid.length() > 0) {
-      dynamicParentUid = parsedParentUid;
-    }
-    // A short body can contain parentUid and omit the phone fields. Do not wipe numbers we already have.
-    bool sawSosPrimary = httpData.indexOf("\"parentPhoneNumber\"") != -1 ||
-        httpData.indexOf("\"primaryEmergencyMobile\"") != -1 ||
-        httpData.indexOf("\"guardianMobileNumber\"") != -1;
-    bool sawSosSecondary = httpData.indexOf("\"secondaryEmergencyMobile\"") != -1 ||
-        httpData.indexOf("\"secondaryGuardianMobileNumber\"") != -1 ||
-        httpData.indexOf("\"guardianPhonesCsv\"") != -1;
-    // Always replace RAM from SOS form fields when present — never keep stale extras.
-    if (parsedParentPhone.length() > 0 || sawSosPrimary) {
-      dynamicParentPhone = parsedParentPhone;
-    }
-    if (parsedGuardianCsv.length() > 0 || sawSosSecondary || sawSosPrimary) {
-      dynamicGuardianPhonesCsv = parsedGuardianCsv;
-    }
-    if (parsedStudentUid.length() > 0) {
-      dynamicStudentUid = parsedStudentUid;
-    }
-    if (parsedStudentName.length() > 0) {
-      dynamicStudentName = parsedStudentName;
-    }
-    if (parsedDeviceName.length() > 0) {
-      dynamicDeviceNickname = parsedDeviceName;
-    }
+    if (parsedStudentUid.length() > 0) dynamicStudentUid = parsedStudentUid;
+    if (parsedStudentName.length() > 0) dynamicStudentName = parsedStudentName;
+    if (parsedDeviceName.length() > 0) dynamicDeviceNickname = parsedDeviceName;
 
     String parsedPhone = parseJsonStringField(httpData, "phoneNumber");
-    if (parsedPhone.length() > 0) {
-      devicePhoneNumber = parsedPhone;
-    }
+    if (parsedPhone.length() > 0) devicePhoneNumber = parsedPhone;
 
     double storedLat = parseJsonDoubleField(httpData, "latitude");
     double storedLon = parseJsonDoubleField(httpData, "longitude");
@@ -2966,25 +3362,36 @@ bool fetchDeviceConfig() {
         }
       }
     }
-    if (!globalHasGPSFix && globalCurrentLat == 0.0 && globalCurrentLon == 0.0 &&
-        storedLat != 0.0 && storedLon != 0.0) {
-      if (!((abs(storedLat - 14.5995) < 0.005) && (abs(storedLon - 120.9842) < 0.005))) {
-        globalCurrentLat = storedLat;
-        globalCurrentLon = storedLon;
-        Serial.printf("[CONFIG] Stored fallback location loaded from Firestore: Lat: %.6f, Lon: %.6f\n",
-                      storedLat, storedLon);
+    if (!globalHasGPSFix && !isValidLatLon(globalCurrentLat, globalCurrentLon) &&
+        isValidLatLon(storedLat, storedLon)) {
+      globalCurrentLat = storedLat;
+      globalCurrentLon = storedLon;
+      if (globalLocationSource.length() == 0 || globalLocationSource == "none") {
+        globalLocationSource = "last_known";
       }
+      Serial.printf("[CONFIG] Stored fallback location loaded from Firestore: Lat: %.6f, Lon: %.6f\n",
+                    storedLat, storedLon);
     }
 
-    Serial.printf("[CONFIG] Loaded: Parent Phone: %s, Guardian Phones CSV: %s, Parent UID: %s, Student UID: %s\n",
-      dynamicParentPhone.c_str(), dynamicGuardianPhonesCsv.c_str(), dynamicParentUid.c_str(), dynamicStudentUid.c_str());
-    if (dynamicParentPhone.length() == 0 && dynamicGuardianPhonesCsv.length() == 0) {
-      Serial.println("[CONFIG] WARNING: Firestore document has no parentPhoneNumber or guardian phones.");
+    long parsedVersion = parseJsonIntegerField(httpData, "configurationVersion");
+    Serial.printf("[CONFIG] Device ID: %s\n", DEVICE_ID);
+    Serial.printf("[CONFIG] Remote version: %ld\n", parsedVersion);
+    Serial.printf("[CONFIG] Local version: %ld\n", dynamicConfigVersion);
+    if (parsedVersion <= 0) {
+      Serial.println("[CONFIG] WARNING: configurationVersion missing/unparsed in Firestore body.");
     }
-    return true;
+    const bool applied = applySosConfigAtomic(
+        parsedVersion, parsedParentPhone, parsedSecondary, parsedParentUid, forceApply);
+    if (!applied) {
+      Serial.println("[CONFIG] Configuration application failed — last verified recipients kept.");
+    }
+    return applied;
   }
 
-  Serial.println("[CONFIG] Firestore config unavailable. SOS will have no SMS recipients until the document can be read.");
+  Serial.println("[CONFIG] Configuration retrieval failed after retries.");
+  Serial.println("[CONFIG] Keeping last verified configuration.");
+  Serial.println("[CONFIG] Synchronization status: FAILED");
+  reportSosSyncStatus("FAILED");
   return false;
 }
 // Queries the SIM card's IMSI (Mobile Country + Mobile Network Code) and dynamically resolves the APN.
@@ -3490,12 +3897,13 @@ static void serviceSerialVoiceCommands() {
       if (serialCmdEquals(buf, "CFGSYNC")) {
         Serial.println("[CONFIG] Manual CFGSYNC — pulling SOS recipients from Firestore...");
         claimModemBusFromI2S("CFGSYNC");
-        const bool ok = fetchDeviceConfig();
+        const bool ok = fetchDeviceConfig(true);
         Serial.printf(
-            "[CONFIG] CFGSYNC %s | parentPhone=%s | guardiansCsv=%s\n",
+            "[CONFIG] CFGSYNC %s | parentPhone=%s | guardiansCsv=%s | cfgVer=%ld\n",
             ok ? "OK" : "FAIL",
             dynamicParentPhone.length() ? maskPhoneForLog(dynamicParentPhone).c_str() : "(empty)",
-            dynamicGuardianPhonesCsv.length() ? dynamicGuardianPhonesCsv.c_str() : "(empty)");
+            dynamicGuardianPhonesCsv.length() ? maskPhoneForLog(dynamicGuardianPhonesCsv).c_str() : "(empty)",
+            (long)dynamicConfigVersion);
         releaseModemBusToI2S();
         recoverMicrophoneListening();
         continue;
@@ -4051,14 +4459,21 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
   emergencyAlertBusy = true;
   voiceDiagT7 = millis(); // SOS event activated (before GPS/SMS/Firebase)
 
-  Serial.printf("\n[ALERT] Triggered by: %s\n", triggerSource.c_str());
-  if (triggerSource == "voice_help") {
-    Serial.println("[SMS] Emergency SMS dispatch...");
+  const bool fromVoice = (triggerSource == "voice_help");
+  const char* sourceLabel = fromVoice ? "VOICE" : "BUTTON";
+  Serial.printf("\n[SOS] Trigger source: %s\n", sourceLabel);
+  Serial.printf("[SOS] Device ID: %s\n", DEVICE_ID);
+  if (fromVoice) {
+    Serial.println("[VOICE] HELP recognized.");
+    Serial.println("[VOICE] Recognition confirmed.");
+    Serial.println("[SOS] Calling centralized SOS handler.");
     if (voiceDiagT6 > 0 && voiceDiagT7 >= voiceDiagT6) {
       Serial.printf("[VOICE][LATENCY] T6->T7 SOS activate=%lums after confirm\n",
                     voiceDiagT7 - voiceDiagT6);
     }
   }
+  Serial.println("[SOS] Using active device configuration.");
+  Serial.printf("[SOS] Config version: %ld\n", dynamicConfigVersion);
 
   // MUST stop I2S on GPIO25/33 before any AT/LBS/HTTP/SMS or responses stay blank.
   pauseMicrophoneForAlert();
@@ -4075,15 +4490,19 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
     Serial.println("[ALERT] Modem UART weak — trying SMS anyway.");
   }
 
-  // Prefer RAM-cached contacts so SMS is not delayed. If empty (common after
-  // boot / prior Firestore 403), do one config pull before refusing SMS.
+  // Prefer RAM/NVS last-verified contacts so SMS is not delayed. Pull once if empty.
   if (dynamicParentPhone.length() == 0 && dynamicGuardianPhonesCsv.length() == 0) {
-    Serial.println("[ALERT] No cached SOS recipients — attempting one Firestore config pull...");
+    Serial.println("[SOS] No RAM recipients — attempting one Firestore config pull...");
     fetchDeviceConfig();
   }
   if (dynamicParentPhone.length() == 0 && dynamicGuardianPhonesCsv.length() == 0) {
-    Serial.println("[ALERT] WARNING: No guardian contact in RAM/Firestore. SMS will be skipped.");
-    Serial.println("[ALERT] Fix: Parent → Devices → SOS SMS, then Serial CFGSYNC / TESTSMS.");
+    Serial.println("[SOS] WARNING: No valid primary recipient. SMS will be skipped.");
+    Serial.println("[SOS] Fix: Parent → Devices → SOS SMS, then CFGSYNC / TESTSMS.");
+  } else {
+    Serial.printf("[SOS] Active primary: %s\n",
+                  maskPhoneForLog(dynamicParentPhone).c_str());
+    Serial.printf("[SOS] Active csv set: %s\n",
+                  dynamicGuardianPhonesCsv.length() ? "yes" : "no");
   }
 
   // Do not queue a second "location update" SMS after this alert.
@@ -4124,12 +4543,13 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
     Serial.println("[ALERT] Location source: none");
   }
 
-  Serial.println("[ALERT] Sending emergency SMS (device SOS recipients only).");
+  Serial.println("[SMS] Dispatching emergency messages.");
   voiceDiagT8 = millis(); // SMS transmission begins
   unsigned long t0 = millis();
   bool smsSent = sendSMSAlert(lat, lon, triggerSource);
   voiceDiagT9 = millis(); // SMS transmission result returned
-  Serial.printf("[ALERT] SMS %s in %lu ms\n", smsSent ? "OK" : "FAIL", millis() - t0);
+  Serial.printf("[SOS] SMS dispatch %s in %lu ms (carrier accept ≠ handset delivery)\n",
+                smsSent ? "OK" : "FAIL", millis() - t0);
   if (triggerSource == "voice_help" && voiceDiagT7 > 0 && voiceDiagT9 >= voiceDiagT7) {
     Serial.printf(
         "[VOICE][LATENCY] T7->T8 SMS start=%lums | T8->T9 SMS done=%lums | "

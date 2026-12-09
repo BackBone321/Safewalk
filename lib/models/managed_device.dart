@@ -20,6 +20,11 @@ class ManagedDevice {
     this.guardianMobileNumber = '',
     this.secondaryGuardianMobileNumber = '',
     this.isEmergencyContactActive = false,
+    this.configurationVersion = 0,
+    this.appliedConfigurationVersion = 0,
+    this.synchronizationStatus = '',
+    this.emergencyContactUpdatedAt,
+    this.configSyncedAt,
     this.lastSeen,
     this.lastGpsUpdate,
     this.latitude,
@@ -46,6 +51,12 @@ class ManagedDevice {
   final String guardianMobileNumber;
   final String secondaryGuardianMobileNumber;
   final bool isEmergencyContactActive;
+  final int configurationVersion;
+  /// Version the ESP32 last ACK'd as applied (from devices/{id}).
+  final int appliedConfigurationVersion;
+  final String synchronizationStatus;
+  final DateTime? emergencyContactUpdatedAt;
+  final DateTime? configSyncedAt;
   final DateTime? lastSeen;
   final DateTime? lastGpsUpdate;
   final double? latitude;
@@ -55,6 +66,39 @@ class ManagedDevice {
   final String deviceStatus;
   final bool isActive;
   final bool hasGpsFix;
+
+  /// True when the device has ACK'd the exact current configuration version.
+  bool get isSosConfigSynced {
+    if (configurationVersion <= 0) return false;
+    if (appliedConfigurationVersion > 0 &&
+        appliedConfigurationVersion >= configurationVersion) {
+      return true;
+    }
+    return synchronizationStatus.trim().toUpperCase() == 'SYNCED' &&
+        (appliedConfigurationVersion <= 0 ||
+            appliedConfigurationVersion >= configurationVersion);
+  }
+
+  /// Parent-facing SOS contact sync label (device must ACK before SYNCED).
+  String get sosSyncLabel {
+    final raw = synchronizationStatus.trim().toUpperCase();
+    if (guardianMobileNumber.trim().isEmpty) return 'No primary number';
+    // Parent save bumps version → stay PENDING until appliedVersion catches up.
+    if (configurationVersion > 0 &&
+        appliedConfigurationVersion > 0 &&
+        appliedConfigurationVersion < configurationVersion) {
+      return isOnline ? 'Synchronization pending' : 'Device offline';
+    }
+    if (raw == 'PENDING') {
+      return isOnline ? 'Synchronization pending' : 'Device offline';
+    }
+    if (raw == 'FAILED') return 'Synchronization failed';
+    if (raw == 'OFFLINE') return 'Device offline';
+    if (raw == 'SYNCED' && isSosConfigSynced) return 'Synchronized';
+    if (!isOnline) return 'Device offline';
+    if (raw == 'SYNCED') return 'Synchronized';
+    return 'Awaiting device sync';
+  }
 
   LatLng? get coordinates =>
       (latitude != null && longitude != null) ? LatLng(latitude!, longitude!) : null;
@@ -102,32 +146,50 @@ class ManagedDevice {
     final loc = device['location'] ?? device['coordinates'] ?? device['currentLocation'];
     if (loc is GeoPoint) geo = loc;
 
-    final latitude = lat ?? geo?.latitude;
-    final longitude = lng ?? geo?.longitude;
-    final hasGps = latitude != null &&
-        longitude != null &&
-        !(latitude.abs() < 0.0001 && longitude.abs() < 0.0001);
+    final rawLat = lat ?? geo?.latitude;
+    final rawLng = lng ?? geo?.longitude;
+    // Drop NMEA mis-parses (0.14,1.39) and Manila demo seed — not real device pins.
+    final coordsPlausible = rawLat != null &&
+        rawLng != null &&
+        !(rawLat.abs() < 0.0001 && rawLng.abs() < 0.0001) &&
+        !((rawLat - 14.5995).abs() < 0.005 &&
+            (rawLng - 120.9842).abs() < 0.005) &&
+        rawLat >= 4.0 &&
+        rawLat <= 21.5 &&
+        rawLng >= 116.0 &&
+        rawLng <= 127.5;
+    final latitude = coordsPlausible ? rawLat : null;
+    final longitude = coordsPlausible ? rawLng : null;
+    final hasGps = latitude != null && longitude != null;
 
-    final guardianPhone = (assignment['guardianMobileNumber'] ??
-            assignment['primaryEmergencyMobile'] ??
-            device['guardianMobileNumber'] ??
-            device['primaryEmergencyMobile'] ??
-            device['parentPhoneNumber'] ??
-            '')
-        .toString()
-        .trim();
-    final secondaryPhone = (assignment['secondaryGuardianMobileNumber'] ??
-            assignment['secondaryEmergencyMobile'] ??
-            device['secondaryGuardianMobileNumber'] ??
-            device['secondaryEmergencyMobile'] ??
-            '')
-        .toString()
-        .trim();
-    final guardianName = (assignment['guardianName'] ??
-            device['guardianName'] ??
-            '')
-        .toString()
-        .trim();
+    // devices/{id} is authoritative for SOS SMS (ESP32 reads this doc).
+    // Assignment is fallback only when the device doc has not been stamped yet.
+    String pickPhone(List<dynamic> candidates) {
+      for (final c in candidates) {
+        final s = (c ?? '').toString().trim();
+        if (s.isNotEmpty) return s;
+      }
+      return '';
+    }
+
+    final guardianPhone = pickPhone([
+      device['primaryEmergencyMobile'],
+      device['parentPhoneNumber'],
+      device['guardianMobileNumber'],
+      assignment['primaryEmergencyMobile'],
+      assignment['parentPhoneNumber'],
+      assignment['guardianMobileNumber'],
+    ]);
+    final secondaryPhone = pickPhone([
+      device['secondaryEmergencyMobile'],
+      device['secondaryGuardianMobileNumber'],
+      assignment['secondaryEmergencyMobile'],
+      assignment['secondaryGuardianMobileNumber'],
+    ]);
+    final guardianName = pickPhone([
+      device['guardianName'],
+      assignment['guardianName'],
+    ]);
     final studentName = (assignment['childName'] ??
             assignment['studentName'] ??
             device['childName'] ??
@@ -161,9 +223,50 @@ class ManagedDevice {
       guardianName: guardianName,
       guardianMobileNumber: guardianPhone,
       secondaryGuardianMobileNumber: secondaryPhone,
-      isEmergencyContactActive: assignment['isEmergencyContactActive'] == true ||
-          device['isEmergencyContactActive'] == true ||
+      isEmergencyContactActive: device['isEmergencyContactActive'] == true ||
+          assignment['isEmergencyContactActive'] == true ||
           guardianPhone.isNotEmpty,
+      // Prefer the higher version so assignment lag cannot hide a device bump
+      // (and vice versa) while screens converge on devices/{id}.
+      configurationVersion: () {
+        final deviceVer = _asInt(device['configurationVersion']) ?? 0;
+        final assignVer = _asInt(assignment['configurationVersion']) ?? 0;
+        if (deviceVer >= assignVer) return deviceVer;
+        return assignVer;
+      }(),
+      appliedConfigurationVersion: _asInt(
+            device['appliedConfigurationVersion'] ??
+                device['configSyncedVersion'] ??
+                assignment['appliedConfigurationVersion'],
+          ) ??
+          0,
+      synchronizationStatus: () {
+        final deviceVer = _asInt(device['configurationVersion']) ?? 0;
+        final assignVer = _asInt(assignment['configurationVersion']) ?? 0;
+        // When device is the newer/authoritative SOS doc, prefer its sync flag.
+        if (deviceVer >= assignVer) {
+          return (device['synchronizationStatus'] ??
+                  assignment['synchronizationStatus'] ??
+                  '')
+              .toString()
+              .trim();
+        }
+        return (assignment['synchronizationStatus'] ??
+                device['synchronizationStatus'] ??
+                '')
+            .toString()
+            .trim();
+      }(),
+      emergencyContactUpdatedAt: _asDate(
+        device['emergencyContactUpdatedAt'] ??
+            assignment['emergencyContactUpdatedAt'] ??
+            device['updatedAt'],
+      ),
+      configSyncedAt: _asDate(
+        device['configSyncedAt'] ??
+            device['appliedAt'] ??
+            assignment['configSyncedAt'],
+      ),
       isAssignmentActive: assignment['isActive'] == true ||
           (assignment['registrationStatus'] ?? '')
                   .toString()
@@ -200,6 +303,13 @@ class ManagedDevice {
   static double? _asDouble(dynamic value) {
     if (value is num) return value.toDouble();
     if (value is String) return double.tryParse(value.trim());
+    return null;
+  }
+
+  static int? _asInt(dynamic value) {
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    if (value is String) return int.tryParse(value.trim());
     return null;
   }
 

@@ -83,6 +83,9 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   Map<String, dynamic> _latestChildDocData = const {};
   Map<String, dynamic> _latestDeviceDocData = const {};
   String _sosGpsRefreshForAlertId = '';
+  /// Keeps the alert you just acknowledged at the top so DONE / NOT RESOLVED
+  /// appear in the same place — no scroll chase.
+  String _actionFocusAlertId = '';
 
   bool _alertsEnabled = true;
   bool _smsAlertsEnabled = true;
@@ -122,7 +125,13 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
 
   bool _isValidLatLng(double lat, double lng) {
     if (lat.abs() < 0.0001 && lng.abs() < 0.0001) return false;
-    return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
+    // Reject Manila demo seed and NMEA-misparse junk (e.g. 0.14, 1.39).
+    if ((lat - 14.5995).abs() < 0.005 && (lng - 120.9842).abs() < 0.005) {
+      return false;
+    }
+    if (lat < 4.0 || lat > 21.5 || lng < 116.0 || lng > 127.5) return false;
+    return true;
   }
 
   LatLng? _coordinatesFromValues(dynamic latValue, dynamic lngValue) {
@@ -668,6 +677,11 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   Future<void> _acknowledgeAlert(String alertId) async {
     final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
     try {
+      if (mounted) {
+        setState(() => _actionFocusAlertId = alertId.trim());
+      } else {
+        _actionFocusAlertId = alertId.trim();
+      }
       await _firestore.collection('emergency_alerts').doc(alertId).set({
         'status': 'acknowledged',
         'ackBy': uid,
@@ -676,6 +690,9 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       }, SetOptions(merge: true));
       _showActionSnack('Alert acknowledged. Marker is now orange.');
     } catch (e) {
+      if (mounted && _actionFocusAlertId == alertId.trim()) {
+        setState(() => _actionFocusAlertId = '');
+      }
       _showActionSnack('Failed to acknowledge alert: $e', isError: true);
     }
   }
@@ -683,6 +700,11 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   Future<void> _markAlertNotResolved(String alertId) async {
     final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
     try {
+      if (mounted) {
+        setState(() => _actionFocusAlertId = alertId.trim());
+      } else {
+        _actionFocusAlertId = alertId.trim();
+      }
       await _firestore.collection('emergency_alerts').doc(alertId).set({
         'status': 'not_resolved',
         'notResolvedBy': uid,
@@ -711,42 +733,106 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         'lng': FieldValue.delete(),
         'lon': FieldValue.delete(),
       }, SetOptions(merge: true));
+      if (mounted && _actionFocusAlertId == alertId.trim()) {
+        setState(() => _actionFocusAlertId = '');
+      } else if (_actionFocusAlertId == alertId.trim()) {
+        _actionFocusAlertId = '';
+      }
       _showActionSnack('Done. Location marker removed from the map.');
     } catch (e) {
       _showActionSnack('Failed to resolve alert: $e', isError: true);
     }
   }
 
+  /// Lower = higher in the alert list. Focused card stays put after Acknowledge.
+  int _alertActionSortRank(String status, String alertId) {
+    final id = alertId.trim();
+    if (_actionFocusAlertId.isNotEmpty && id == _actionFocusAlertId) return -1;
+    final s = status.toLowerCase().trim();
+    if (s == 'active' || s == 'verifying_speech') return 0;
+    if (s == 'acknowledged' || s == 'not_resolved' || s == 'responded') {
+      return 1;
+    }
+    return 2;
+  }
+
+  void _sortGuardianAlertDocs(
+    List<QueryDocumentSnapshot<Map<String, dynamic>>> docs,
+  ) {
+    docs.sort((a, b) {
+      final aData = a.data();
+      final bData = b.data();
+      final aRank = _alertActionSortRank(
+        (aData['status'] ?? '').toString(),
+        a.id,
+      );
+      final bRank = _alertActionSortRank(
+        (bData['status'] ?? '').toString(),
+        b.id,
+      );
+      if (aRank != bRank) return aRank.compareTo(bRank);
+      final aTs = aData['timestamp'] as Timestamp?;
+      final bTs = bData['timestamp'] as Timestamp?;
+      return (bTs?.millisecondsSinceEpoch ?? 0).compareTo(
+        aTs?.millisecondsSinceEpoch ?? 0,
+      );
+    });
+  }
+
   Widget _buildAlertStatusActions(String alertId, String status) {
     final normalized = status.toLowerCase().trim();
     final isActive =
         normalized == 'active' || normalized == 'verifying_speech';
+
+    // Same fixed bar height for every state so ACKNOWLEDGE does not push the
+    // card down when it swaps to DONE + NOT RESOLVED.
+    const barHeight = 40.0;
+
     if (isActive) {
-      return _buildFullWidthStatusButton(
-        label: 'ACKNOWLEDGE',
-        color: AppColors.green,
-        onTap: () => _acknowledgeAlert(alertId),
+      return SizedBox(
+        width: double.infinity,
+        height: barHeight,
+        child: _buildFullWidthStatusButton(
+          label: 'ACKNOWLEDGE',
+          color: AppColors.green,
+          onTap: () => _acknowledgeAlert(alertId),
+        ),
       );
     }
-    if (normalized == 'acknowledged' ||
-        normalized == 'not_resolved' ||
-        normalized == 'responded') {
-      return Column(
-        children: [
-          _buildFullWidthStatusButton(
-            label: 'DONE',
-            color: const Color(0xFFCB392B),
-            onTap: () => _resolveAlertDone(alertId),
-          ),
-          if (normalized == 'acknowledged') ...[
-            const SizedBox(height: 8),
-            _buildFullWidthStatusButton(
-              label: 'NOT RESOLVED',
-              color: const Color(0xFF6D28D9),
-              onTap: () => _markAlertNotResolved(alertId),
+    if (normalized == 'acknowledged') {
+      return SizedBox(
+        width: double.infinity,
+        height: barHeight,
+        child: Row(
+          children: [
+            Expanded(
+              child: _buildFullWidthStatusButton(
+                label: 'DONE',
+                color: const Color(0xFFCB392B),
+                onTap: () => _resolveAlertDone(alertId),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: _buildFullWidthStatusButton(
+                label: 'NOT RESOLVED',
+                color: const Color(0xFF6D28D9),
+                onTap: () => _markAlertNotResolved(alertId),
+              ),
             ),
           ],
-        ],
+        ),
+      );
+    }
+    if (normalized == 'not_resolved' || normalized == 'responded') {
+      return SizedBox(
+        width: double.infinity,
+        height: barHeight,
+        child: _buildFullWidthStatusButton(
+          label: 'DONE',
+          color: const Color(0xFFCB392B),
+          onTap: () => _resolveAlertDone(alertId),
+        ),
       );
     }
     return const SizedBox.shrink();
@@ -757,29 +843,28 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     required Color color,
     required VoidCallback onTap,
   }) {
-    return SizedBox(
-      width: double.infinity,
-      child: Material(
-        color: color,
-        borderRadius: BorderRadius.circular(8),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(8),
-          onTap: onTap,
-          child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: AppColors.gold.withValues(alpha: 0.4)),
-            ),
+    return Material(
+      color: color,
+      borderRadius: BorderRadius.circular(8),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: AppColors.gold.withValues(alpha: 0.4)),
+          ),
+          child: Center(
             child: Text(
               label,
+              textAlign: TextAlign.center,
               style: const TextStyle(
                 fontFamily: _bf,
                 color: Colors.white,
-                letterSpacing: 3,
+                letterSpacing: 2,
                 fontSize: 10,
-                fontWeight: FontWeight.w400,
+                height: 1.0,
+                fontWeight: FontWeight.w600,
               ),
             ),
           ),
@@ -2482,21 +2567,8 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                 .where(
                                   (doc) => _doesAlertMatchParent(doc.data()),
                                 )
-                                .toList()..sort((a, b) {
-                              final aData = a.data();
-                              final bData = b.data();
-                              final aStatus = (aData['status'] ?? '').toString().toLowerCase();
-                              final bStatus = (bData['status'] ?? '').toString().toLowerCase();
-                              final aIsActive = aStatus == 'active' || aStatus == 'verifying_speech';
-                              final bIsActive = bStatus == 'active' || bStatus == 'verifying_speech';
-                              if (aIsActive != bIsActive) {
-                                return aIsActive ? -1 : 1; // ACTIVE on top
-                              }
-                              final aTs = aData['timestamp'] as Timestamp?;
-                              final bTs = bData['timestamp'] as Timestamp?;
-                              return (bTs?.millisecondsSinceEpoch ?? 0)
-                                  .compareTo(aTs?.millisecondsSinceEpoch ?? 0);
-                            });
+                                .toList();
+                        _sortGuardianAlertDocs(docs);
                         if (docs.isEmpty) {
                           return Center(
                             child: Column(
@@ -3662,22 +3734,8 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         final docs =
             snapshot.data!.docs
                 .where((doc) => _doesAlertMatchParent(doc.data()))
-                .toList()..sort((a, b) {
-              final aData = a.data();
-              final bData = b.data();
-              final aStatus = (aData['status'] ?? '').toString().toLowerCase();
-              final bStatus = (bData['status'] ?? '').toString().toLowerCase();
-              final aIsActive = aStatus == 'active' || aStatus == 'verifying_speech';
-              final bIsActive = bStatus == 'active' || bStatus == 'verifying_speech';
-              if (aIsActive != bIsActive) {
-                return aIsActive ? -1 : 1;
-              }
-              final aTs = aData['timestamp'] as Timestamp?;
-              final bTs = bData['timestamp'] as Timestamp?;
-              return (bTs?.millisecondsSinceEpoch ?? 0).compareTo(
-                aTs?.millisecondsSinceEpoch ?? 0,
-              );
-            });
+                .toList();
+        _sortGuardianAlertDocs(docs);
         if (docs.isEmpty) {
           return Center(
             child: Padding(
@@ -3969,22 +4027,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
               return isEmergency && isOpen && _doesAlertMatchParent(data);
             }),
           );
-          sosDocs.sort((a, b) {
-            final aData = a.data();
-            final bData = b.data();
-            final aStatus = (aData['status'] ?? '').toString().toLowerCase();
-            final bStatus = (bData['status'] ?? '').toString().toLowerCase();
-            final aIsActive = aStatus == 'active' || aStatus == 'verifying_speech';
-            final bIsActive = bStatus == 'active' || bStatus == 'verifying_speech';
-            if (aIsActive != bIsActive) {
-              return aIsActive ? -1 : 1;
-            }
-            final aTs = aData['timestamp'] as Timestamp?;
-            final bTs = bData['timestamp'] as Timestamp?;
-            return (bTs?.millisecondsSinceEpoch ?? 0).compareTo(
-              aTs?.millisecondsSinceEpoch ?? 0,
-            );
-          });
+          _sortGuardianAlertDocs(sosDocs);
         }
 
         final latestSosData = sosDocs.isNotEmpty ? sosDocs.first.data() : null;
@@ -4095,111 +4138,104 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         final childOnline = _deviceStatus.toLowerCase() == 'active' ||
             _deviceStatus.toLowerCase() == 'online';
 
+        Widget mapActionChip({
+          required String label,
+          required Color color,
+          required VoidCallback onTap,
+        }) {
+          return Material(
+            color: Colors.transparent,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(999),
+              onTap: onTap,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 13,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: color,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.6),
+                    width: 1,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.4),
+                      blurRadius: 8,
+                      offset: const Offset(0, 2),
+                    ),
+                  ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.check_circle_outline,
+                      color: Colors.white,
+                      size: 14,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      label,
+                      style: const TextStyle(
+                        fontFamily: _bf,
+                        color: Colors.white,
+                        fontSize: 10,
+                        letterSpacing: 1.2,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
         Widget? sosActions;
         if (hasSosPoints && latestSosAlertId.isNotEmpty) {
+          final isMapActive = latestSosStatus == 'active' ||
+              latestSosStatus == 'verifying_speech';
+          final isMapAck = latestSosStatus == 'acknowledged';
+          final isMapDoneable = isMapAck ||
+              latestSosStatus == 'not_resolved' ||
+              latestSosStatus == 'responded';
           sosActions = Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              Material(
-                color: Colors.transparent,
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(999),
-                  onTap: () {
-                    if (latestSosStatus == 'active' ||
-                        latestSosStatus == 'verifying_speech') {
-                      _acknowledgeAlert(latestSosAlertId);
-                    } else if (latestSosStatus == 'acknowledged' ||
-                        latestSosStatus == 'not_resolved' ||
-                        latestSosStatus == 'responded') {
-                      _resolveAlertDone(latestSosAlertId);
-                    }
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 13,
-                      vertical: 6,
+              if (isMapActive)
+                mapActionChip(
+                  label: 'ACKNOWLEDGE',
+                  color: const Color(0xFFCB392B),
+                  onTap: () => _acknowledgeAlert(latestSosAlertId),
+                )
+              else if (isMapAck)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    mapActionChip(
+                      label: 'DONE',
+                      color: const Color(0xFFEA580C),
+                      onTap: () => _resolveAlertDone(latestSosAlertId),
                     ),
-                    decoration: BoxDecoration(
-                      color: latestSosStatus == 'responded'
-                          ? const Color(0xFF111827)
-                          : latestSosStatus == 'acknowledged'
-                          ? const Color(0xFFEA580C)
-                          : latestSosStatus == 'not_resolved'
-                          ? const Color(0xFF6D28D9)
-                          : const Color(0xFFCB392B),
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.6),
-                        width: 1,
-                      ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.4),
-                          blurRadius: 8,
-                          offset: const Offset(0, 2),
-                        ),
-                      ],
+                    const SizedBox(width: 6),
+                    mapActionChip(
+                      label: 'NOT RESOLVED',
+                      color: const Color(0xFF6D28D9),
+                      onTap: () => _markAlertNotResolved(latestSosAlertId),
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(
-                          Icons.check_circle_outline,
-                          color: Colors.white,
-                          size: 14,
-                        ),
-                        const SizedBox(width: 5),
-                        Text(
-                          (latestSosStatus == 'active' ||
-                                  latestSosStatus == 'verifying_speech')
-                              ? 'ACKNOWLEDGE'
-                              : 'DONE',
-                          style: const TextStyle(
-                            fontFamily: _bf,
-                            color: Colors.white,
-                            fontSize: 10,
-                            letterSpacing: 1.2,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                  ],
+                )
+              else if (isMapDoneable)
+                mapActionChip(
+                  label: 'DONE',
+                  color: latestSosStatus == 'responded'
+                      ? const Color(0xFF111827)
+                      : const Color(0xFF6D28D9),
+                  onTap: () => _resolveAlertDone(latestSosAlertId),
                 ),
-              ),
-              if (latestSosStatus == 'acknowledged') ...[
-                const SizedBox(height: 6),
-                Material(
-                  color: Colors.transparent,
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(999),
-                    onTap: () => _markAlertNotResolved(latestSosAlertId),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 13,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF6D28D9),
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.6),
-                        ),
-                      ),
-                      child: const Text(
-                        'NOT RESOLVED',
-                        style: TextStyle(
-                          fontFamily: _bf,
-                          color: Colors.white,
-                          fontSize: 10,
-                          letterSpacing: 1.2,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
               if (hasSosPoints) ...[
                 const SizedBox(height: 6),
                 Container(

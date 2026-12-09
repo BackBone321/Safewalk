@@ -23,6 +23,7 @@ class ParentDeviceService {
 
   /// Avoid re-patching the same bad modem clock stamp forever in one session.
   final Map<String, DateTime> _repairedClockAt = <String, DateTime>{};
+  final Map<String, DateTime> _clearedBadCoordsAt = <String, DateTime>{};
 
   CollectionReference<Map<String, dynamic>> get _assignments =>
       _firestore.collection('parent_device_assignments');
@@ -68,7 +69,50 @@ class ParentDeviceService {
         .where(FieldPath.documentId, isGreaterThanOrEqualTo: '${uid}_')
         .where(FieldPath.documentId, isLessThanOrEqualTo: '${uid}_\uf8ff');
 
-    return byDocId.snapshots().asyncMap((_) => _loadParentDevices(uid));
+    // Also watch devices/{id} so ESP32 SYNCED ACKs refresh My Devices without
+    // waiting for an assignment write.
+    final byParentDevices =
+        _devices.where('parentUid', isEqualTo: uid);
+
+    late StreamController<List<ManagedDevice>> controller;
+    StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? assignSub;
+    StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? deviceSub;
+    var reloadInFlight = false;
+    var reloadAgain = false;
+
+    Future<void> reload() async {
+      // Coalesce bursts (device + assignment writes) without dropping the last one.
+      if (reloadInFlight) {
+        reloadAgain = true;
+        return;
+      }
+      reloadInFlight = true;
+      try {
+        do {
+          reloadAgain = false;
+          final list = await _loadParentDevices(uid);
+          if (!controller.isClosed) controller.add(list);
+        } while (reloadAgain);
+      } catch (e, st) {
+        if (!controller.isClosed) controller.addError(e, st);
+      } finally {
+        reloadInFlight = false;
+      }
+    }
+
+    controller = StreamController<List<ManagedDevice>>(
+      onListen: () {
+        assignSub = byDocId.snapshots().listen((_) => reload());
+        deviceSub = byParentDevices.snapshots().listen((_) => reload());
+        unawaited(reload());
+      },
+      onCancel: () async {
+        await assignSub?.cancel();
+        await deviceSub?.cancel();
+        await controller.close();
+      },
+    );
+    return controller.stream;
   }
 
   /// One-shot repair used by My Devices "Refresh list".
@@ -308,6 +352,12 @@ class ParentDeviceService {
           deviceData: deviceData,
         );
       }
+    }
+    if (deviceData.isNotEmpty && resolvedDocId.isNotEmpty) {
+      await _clearImplausibleDeviceCoords(
+        deviceDocId: resolvedDocId,
+        deviceData: deviceData,
+      );
     }
 
     return ManagedDevice.fromMaps(
@@ -668,22 +718,33 @@ class ParentDeviceService {
 
   /// Build per-device SOS/HELP SMS recipient fields (no hardcoded numbers).
   ///
-  /// ESP32 caches `parentPhoneNumber` + `guardianPhonesCsv` for offline SMS.
-  /// Alias fields mirror the product naming without duplicating collections.
+  /// Authoritative store for ESP32 + UI: `devices/{deviceId}` (mirrored onto
+  /// `parent_device_assignments` so both screens stay identical).
+  ///
+  /// Pass [configurationVersion] explicitly so device + assignment + request
+  /// docs never diverge via independent `FieldValue.increment` races.
   static Map<String, dynamic> _contactFields({
     required String guardianName,
     required String guardianMobile,
     String secondaryGuardianMobile = '',
+    String updatedBy = '',
+    int? configurationVersion,
   }) {
     final primary = GuardianPhone.normalize(guardianMobile);
     final secondaryRaw = secondaryGuardianMobile.trim();
     final secondary = secondaryRaw.isEmpty
         ? ''
         : GuardianPhone.normalize(secondaryRaw);
+    if (secondary.isNotEmpty && secondary == primary) {
+      throw StateError(
+        'Secondary SOS number must differ from the primary number.',
+      );
+    }
     final csvParts = <String>[
       if (primary.isNotEmpty) primary,
-      if (secondary.isNotEmpty && secondary != primary) secondary,
+      if (secondary.isNotEmpty) secondary,
     ];
+    final by = updatedBy.trim();
     return {
       'guardianName': guardianName.trim(),
       'guardianMobileNumber': primary,
@@ -705,7 +766,21 @@ class ParentDeviceService {
       'isEmergencyContactActive': primary.isNotEmpty,
       'emergencySmsPurpose': 'sos_help_only',
       'emergencyContactUpdatedAt': FieldValue.serverTimestamp(),
+      'updatedAt': FieldValue.serverTimestamp(),
+      if (by.isNotEmpty) 'updatedBy': by,
+      // Shared absolute version (callers must compute one value for all docs).
+      'configurationVersion': configurationVersion ?? 1,
+      'synchronizationStatus': 'PENDING',
     };
+  }
+
+  static int _readConfigVersion(Map<String, dynamic>? data) {
+    if (data == null) return 0;
+    final v = data['configurationVersion'];
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    if (v is String) return int.tryParse(v.trim()) ?? 0;
+    return 0;
   }
 
   Future<void> submitRegistrationRequest({
@@ -739,32 +814,26 @@ class ParentDeviceService {
       // Heal list visibility instead of failing — parent already owns it.
       final deviceId = preview.deviceId;
       final assignmentId = assignmentDocId(uid, deviceId);
-      await _assignments.doc(assignmentId).set({
-        'parentUid': uid,
-        'parentName': parentName.trim(),
-        'parentEmail': parentEmail.trim(),
-        'parentPhone': parentPhone.trim(),
-        'deviceId': deviceId,
-        'deviceDocId': preview.isNewDevice
-            ? deviceId
-            : preview.deviceDocId.trim(),
-        'deviceName': nick.isNotEmpty ? nick : preview.deviceName,
-        'childName': child,
-        'studentName': child,
-        'isActive': true,
-        'registrationStatus': 'active',
-        'updatedAt': FieldValue.serverTimestamp(),
-        ..._contactFields(
-          guardianName: guardianName.trim().isEmpty
-              ? 'Guardian'
-              : guardianName.trim(),
-          guardianMobile: guardianMobileNumber,
-          secondaryGuardianMobile: secondaryGuardianMobileNumber.trim(),
-        ),
-      }, SetOptions(merge: true));
-      await _devices.doc(
-        preview.isNewDevice ? deviceId : preview.deviceDocId.trim(),
-      ).set({
+      final deviceDocId = preview.isNewDevice
+          ? deviceId
+          : preview.deviceDocId.trim();
+      final deviceSnap = await _devices.doc(deviceDocId).get();
+      final assignSnap = await _assignments.doc(assignmentId).get();
+      final cur = [
+        _readConfigVersion(deviceSnap.data()),
+        _readConfigVersion(assignSnap.data()),
+      ].fold<int>(0, (a, b) => a > b ? a : b);
+      final nextVer = cur + 1;
+      final healContact = _contactFields(
+        guardianName: guardianName.trim().isEmpty
+            ? 'Guardian'
+            : guardianName.trim(),
+        guardianMobile: guardianMobileNumber,
+        secondaryGuardianMobile: secondaryGuardianMobileNumber.trim(),
+        updatedBy: uid,
+        configurationVersion: nextVer,
+      );
+      await _devices.doc(deviceDocId).set({
         'deviceId': deviceId,
         'parentUid': uid,
         'deviceName': nick.isNotEmpty ? nick : preview.deviceName,
@@ -773,7 +842,22 @@ class ParentDeviceService {
         'isActive': true,
         'status': 'active',
         'registrationStatus': 'active',
+        ...healContact,
+      }, SetOptions(merge: true));
+      await _assignments.doc(assignmentId).set({
+        'parentUid': uid,
+        'parentName': parentName.trim(),
+        'parentEmail': parentEmail.trim(),
+        'parentPhone': parentPhone.trim(),
+        'deviceId': deviceId,
+        'deviceDocId': deviceDocId,
+        'deviceName': nick.isNotEmpty ? nick : preview.deviceName,
+        'childName': child,
+        'studentName': child,
+        'isActive': true,
+        'registrationStatus': 'active',
         'updatedAt': FieldValue.serverTimestamp(),
+        ...healContact,
       }, SetOptions(merge: true));
       return;
     }
@@ -785,10 +869,18 @@ class ParentDeviceService {
     final assignmentId = assignmentDocId(uid, deviceId);
     final studentProfileId = assignmentId;
     final gName = guardianName.trim().isEmpty ? 'Guardian' : guardianName.trim();
+    final existingDevice = await _devices.doc(deviceDocId).get();
+    final existingAssign = await _assignments.doc(assignmentId).get();
+    final existingVer = [
+      _readConfigVersion(existingDevice.data()),
+      _readConfigVersion(existingAssign.data()),
+    ].fold<int>(0, (a, b) => a > b ? a : b);
     final contact = _contactFields(
       guardianName: gName,
       guardianMobile: guardianMobileNumber,
       secondaryGuardianMobile: secondary,
+      updatedBy: uid,
+      configurationVersion: existingVer + 1,
     );
 
     // Parent-controlled registry: create or claim devices/{deviceId}.
@@ -883,7 +975,14 @@ class ParentDeviceService {
   }
 
   /// Update per-device guardian emergency contact and push to ESP32 device doc.
-  Future<void> updateEmergencyContact({
+  ///
+  /// Writes the same contact + [configurationVersion] to:
+  /// - `devices/{deviceDocId}` (authoritative for ESP32 + My Devices / SOS SMS)
+  /// - `parent_device_assignments/{assignmentId}` (mirror for list joins)
+  /// - `device_registration_requests/{assignmentId}` (admin mirror)
+  ///
+  /// Returns only after a re-read of `devices/{id}` confirms the saved numbers.
+  Future<ManagedDevice> updateEmergencyContact({
     required String parentUid,
     required String deviceId,
     required String guardianName,
@@ -895,12 +994,16 @@ class ParentDeviceService {
     if (uid.isEmpty || dId.isEmpty) {
       throw StateError('Parent and device are required.');
     }
-    if (!GuardianPhone.isValid(guardianMobileNumber)) {
-      throw StateError(GuardianPhone.invalidMessage);
+    final primaryError = GuardianPhone.validationError(guardianMobileNumber);
+    if (primaryError != null) {
+      throw StateError(primaryError);
     }
     final secondary = secondaryGuardianMobileNumber.trim();
-    if (secondary.isNotEmpty && !GuardianPhone.isValid(secondary)) {
-      throw StateError('Secondary ${GuardianPhone.invalidMessage}');
+    if (secondary.isNotEmpty) {
+      final secondaryError = GuardianPhone.validationError(secondary);
+      if (secondaryError != null) {
+        throw StateError('Secondary: $secondaryError');
+      }
     }
 
     final paired = await _requirePairedAssignment(
@@ -908,42 +1011,110 @@ class ParentDeviceService {
       deviceId: dId,
     );
     final assignmentId = paired.assignmentId;
-    final deviceDocId = paired.deviceDocId;
+    // Always resolve the live devices/ doc id — never invent a new device row.
+    final found = await _findDevice(dId);
+    final deviceDocId = (found?.id ?? paired.deviceDocId).trim().isEmpty
+        ? dId
+        : (found?.id ?? paired.deviceDocId).trim();
+    if (found == null) {
+      final existing = await _devices.doc(deviceDocId).get();
+      if (!existing.exists) {
+        throw StateError(
+          'Device document "$deviceDocId" was not found. SOS contacts were not changed.',
+        );
+      }
+    }
     final gName = guardianName.trim().isEmpty ? 'Guardian' : guardianName.trim();
+
+    // One shared next version from max(device, assignment) — prevents UI v3 vs
+    // device v5 drift and ESP32 phantom local versions.
+    final deviceSnap = await _devices.doc(deviceDocId).get();
+    final assignSnap = await _assignments.doc(assignmentId).get();
+    final deviceVer = _readConfigVersion(deviceSnap.data());
+    final assignVer = _readConfigVersion(assignSnap.data());
+    final appliedVer = _readConfigVersion({
+      'configurationVersion': deviceSnap.data()?['appliedConfigurationVersion'],
+    });
+    final nextVersion =
+        (deviceVer > assignVer ? deviceVer : assignVer).clamp(0, 1 << 30) + 1;
+    // If ESP32 reported a phantom applied version ahead of Firestore, jump past it.
+    final safeNext =
+        nextVersion > appliedVer ? nextVersion : appliedVer + 1;
+
+    final expectedPrimary = GuardianPhone.normalize(guardianMobileNumber);
+    final expectedSecondary = secondary.isEmpty
+        ? ''
+        : GuardianPhone.normalize(secondary);
+
     final contact = _contactFields(
       guardianName: gName,
       guardianMobile: guardianMobileNumber,
       secondaryGuardianMobile: secondary,
+      updatedBy: uid,
+      configurationVersion: safeNext,
     );
 
-    await _assignments.doc(assignmentId).set({
-      ...contact,
-      'updatedAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+    // Device first — ESP32 polls this document. Keep parentUid so rules + ownership stay intact.
     await _devices.doc(deviceDocId).set({
       ...contact,
-      // Ensure ESP32 config fetch always sees these exact keys.
-      'parentPhoneNumber': contact['parentPhoneNumber'],
+      'parentUid': uid,
+      'parentPhoneNumber': expectedPrimary,
       'guardianPhonesCsv': contact['guardianPhonesCsv'],
-      'updatedAt': FieldValue.serverTimestamp(),
+      'deviceId': dId,
+      'deviceDocId': deviceDocId,
     }, SetOptions(merge: true));
+    // Mirror so My Devices stream joins never show a stale assignment copy.
     await _assignments.doc(assignmentId).set({
-      'parentPhoneNumber': contact['parentPhoneNumber'],
-      'guardianPhonesCsv': contact['guardianPhonesCsv'],
-      'primaryEmergencyMobile': contact['primaryEmergencyMobile'],
-      'secondaryEmergencyMobile': contact['secondaryEmergencyMobile'],
+      ...contact,
+      'deviceId': dId,
+      'deviceDocId': deviceDocId,
+      'parentUid': uid,
     }, SetOptions(merge: true));
     await _requests.doc(assignmentId).set({
       'guardianName': gName,
-      'guardianMobileNumber': contact['guardianMobileNumber'],
-      'secondaryGuardianMobileNumber':
-          contact['secondaryGuardianMobileNumber'],
-      'primaryEmergencyMobile': contact['primaryEmergencyMobile'],
-      'secondaryEmergencyMobile': contact['secondaryEmergencyMobile'],
-      'parentPhoneNumber': contact['parentPhoneNumber'],
+      'guardianMobileNumber': expectedPrimary,
+      'secondaryGuardianMobileNumber': expectedSecondary,
+      'primaryEmergencyMobile': expectedPrimary,
+      'secondaryEmergencyMobile': expectedSecondary,
+      'parentPhoneNumber': expectedPrimary,
       'guardianPhonesCsv': contact['guardianPhonesCsv'],
+      'configurationVersion': safeNext,
+      'synchronizationStatus': 'PENDING',
+      'updatedBy': uid,
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
+
+    // Confirm authoritative device doc matches what the parent submitted.
+    final verifySnap = await _devices.doc(deviceDocId).get();
+    final verified = verifySnap.data() ?? <String, dynamic>{};
+    final savedPrimary = GuardianPhone.normalize(
+      (verified['primaryEmergencyMobile'] ??
+              verified['parentPhoneNumber'] ??
+              verified['guardianMobileNumber'] ??
+              '')
+          .toString(),
+    );
+    final savedSecondary = GuardianPhone.normalize(
+      (verified['secondaryEmergencyMobile'] ??
+              verified['secondaryGuardianMobileNumber'] ??
+              '')
+          .toString(),
+    );
+    if (savedPrimary != expectedPrimary) {
+      throw StateError(
+        'Save did not stick on the device record. Please try again.',
+      );
+    }
+    if (savedSecondary != expectedSecondary) {
+      throw StateError(
+        'Secondary number did not save correctly. Please try again.',
+      );
+    }
+    if (_readConfigVersion(verified) != safeNext) {
+      throw StateError(
+        'Configuration version did not update. Please try again.',
+      );
+    }
 
     await _writeAudit(
       action: 'emergency_sms_recipients_updated',
@@ -951,8 +1122,53 @@ class ParentDeviceService {
       studentUid: '',
       deviceId: dId,
       deviceDocId: deviceDocId,
-      details: 'Guardian SMS contact updated for device',
+      details:
+          'Guardian SMS contact updated to v$safeNext (PENDING until device ACK)',
       actorUid: uid,
+    );
+
+    final assignAfter = await _assignments.doc(assignmentId).get();
+    return ManagedDevice.fromMaps(
+      assignmentId: assignmentId,
+      assignment: assignAfter.data() ?? <String, dynamic>{},
+      deviceDocId: deviceDocId,
+      device: verified,
+    );
+  }
+
+  /// Reload authoritative SOS fields from `devices/{deviceDocId}` for the edit form.
+  Future<ManagedDevice?> loadDeviceSosConfig({
+    required String parentUid,
+    required String deviceId,
+  }) async {
+    final uid = parentUid.trim();
+    final dId = deviceId.trim();
+    if (uid.isEmpty || dId.isEmpty) return null;
+    final paired = await _requirePairedAssignment(
+      parentUid: uid,
+      deviceId: dId,
+    );
+    final found = await _findDevice(dId);
+    final deviceDocId = (found?.id ?? paired.deviceDocId).trim().isEmpty
+        ? dId
+        : (found?.id ?? paired.deviceDocId).trim();
+    final assignSnap = await _assignments.doc(paired.assignmentId).get();
+    final deviceSnap = await _devices.doc(deviceDocId).get();
+    if (!deviceSnap.exists || deviceSnap.data() == null) {
+      // Fall back to assignment only when the device doc is missing.
+      if (!assignSnap.exists || assignSnap.data() == null) return null;
+      return ManagedDevice.fromMaps(
+        assignmentId: paired.assignmentId,
+        assignment: assignSnap.data()!,
+        deviceDocId: deviceDocId,
+        device: const <String, dynamic>{},
+      );
+    }
+    return ManagedDevice.fromMaps(
+      assignmentId: paired.assignmentId,
+      assignment: assignSnap.data() ?? <String, dynamic>{},
+      deviceDocId: deviceDocId,
+      device: deviceSnap.data()!,
     );
   }
 
@@ -1248,9 +1464,12 @@ class ParentDeviceService {
       'guardianName': FieldValue.delete(),
       'guardianMobileNumber': FieldValue.delete(),
       'secondaryGuardianMobileNumber': FieldValue.delete(),
+      'primaryEmergencyMobile': FieldValue.delete(),
+      'secondaryEmergencyMobile': FieldValue.delete(),
       'parentPhoneNumber': FieldValue.delete(),
       'guardianPhonesCsv': '',
       'isEmergencyContactActive': false,
+      'synchronizationStatus': 'OFFLINE',
       'unpairedAt': FieldValue.serverTimestamp(),
       'unpairedBy': actorUid,
       'updatedAt': FieldValue.serverTimestamp(),
@@ -1278,8 +1497,11 @@ class ParentDeviceService {
       'guardianName': FieldValue.delete(),
       'guardianMobileNumber': FieldValue.delete(),
       'secondaryGuardianMobileNumber': FieldValue.delete(),
+      'primaryEmergencyMobile': FieldValue.delete(),
+      'secondaryEmergencyMobile': FieldValue.delete(),
       'guardianPhonesCsv': '',
       'isEmergencyContactActive': false,
+      'synchronizationStatus': 'OFFLINE',
       'registrationStatus': 'unpaired',
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
@@ -1354,6 +1576,77 @@ class ParentDeviceService {
         src == 'cellular' ||
         src == 'cell' ||
         src == 'none';
+  }
+
+  static bool _hasImplausibleDeviceCoords(Map<String, dynamic> deviceData) {
+    double? asDouble(dynamic value) {
+      if (value is num) return value.toDouble();
+      if (value is String) return double.tryParse(value.trim());
+      return null;
+    }
+
+    double? lat = asDouble(deviceData['latitude'] ?? deviceData['lat']);
+    double? lng =
+        asDouble(deviceData['longitude'] ?? deviceData['lng'] ?? deviceData['lon']);
+    final loc = deviceData['location'] ?? deviceData['coordinates'];
+    if (loc is GeoPoint) {
+      lat ??= loc.latitude;
+      lng ??= loc.longitude;
+    } else if (loc is String) {
+      final m = RegExp(
+        r'(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)',
+      ).firstMatch(loc);
+      if (m != null) {
+        lat ??= double.tryParse(m.group(1) ?? '');
+        lng ??= double.tryParse(m.group(2) ?? '');
+      }
+    }
+    if (lat == null || lng == null) return false;
+    if (lat.abs() < 0.0001 && lng.abs() < 0.0001) return true;
+    if ((lat - 14.5995).abs() < 0.005 && (lng - 120.9842).abs() < 0.005) {
+      return true;
+    }
+    // Outside PH operating box → NMEA DDMM misparse / bad LBS.
+    return lat < 4.0 || lat > 21.5 || lng < 116.0 || lng > 127.5;
+  }
+
+  Future<void> _clearImplausibleDeviceCoords({
+    required String deviceDocId,
+    required Map<String, dynamic> deviceData,
+  }) async {
+    final id = deviceDocId.trim();
+    if (id.isEmpty) return;
+    if (!_hasImplausibleDeviceCoords(deviceData)) return;
+    final last = _clearedBadCoordsAt[id];
+    if (last != null &&
+        DateTime.now().difference(last) < const Duration(minutes: 5)) {
+      return;
+    }
+    _clearedBadCoordsAt[id] = DateTime.now();
+    try {
+      await _devices.doc(id).set({
+        'latitude': FieldValue.delete(),
+        'longitude': FieldValue.delete(),
+        'coordinates': FieldValue.delete(),
+        'location': 'pending',
+        'locationSource': 'none',
+        'hasGpsFix': false,
+        'locationCleared': false,
+        'badCoordClearedAt': FieldValue.serverTimestamp(),
+        'badCoordClearReason': 'implausible_outside_ph_or_nmea_misparse',
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+      deviceData.remove('latitude');
+      deviceData.remove('longitude');
+      deviceData.remove('coordinates');
+      deviceData['location'] = 'pending';
+      deviceData['locationSource'] = 'none';
+      deviceData['hasGpsFix'] = false;
+      debugPrint('Cleared implausible coords on devices/$id');
+    } catch (e) {
+      _clearedBadCoordsAt.remove(id);
+      debugPrint('bad-coord clear failed for $id: $e');
+    }
   }
 
   Future<void> _repairStaleModemClock({

@@ -526,7 +526,13 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
 
   bool _isValidLatLng(double lat, double lng) {
     if (lat.abs() < 0.0001 && lng.abs() < 0.0001) return false;
-    return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
+    // Reject Manila demo seed and NMEA-misparse junk (e.g. 0.14, 1.39).
+    if ((lat - 14.5995).abs() < 0.005 && (lng - 120.9842).abs() < 0.005) {
+      return false;
+    }
+    if (lat < 4.0 || lat > 21.5 || lng < 116.0 || lng > 127.5) return false;
+    return true;
   }
 
   LatLng? _coordinatesFromValues(dynamic latValue, dynamic lngValue) {

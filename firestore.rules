@@ -75,7 +75,15 @@ service cloud.firestore {
           'lastVoiceAlertAt',
           'lastLocationHistoryAt',
           'lastLocationHistoryLat',
-          'lastLocationHistoryLng'
+          'lastLocationHistoryLng',
+          // SOS contact sync ack only — never phone/ownership fields.
+          // Never allow firmware to write configurationVersion (parent owns that).
+          'synchronizationStatus',
+          'configSyncedAt',
+          'configSyncedVersion',
+          'appliedConfigurationVersion',
+          'appliedAt',
+          'deviceId'
         ]);
     }
 
