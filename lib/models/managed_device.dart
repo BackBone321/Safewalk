@@ -283,9 +283,9 @@ class ManagedDevice {
           .toString(),
       lastSeen: _asDate(device['lastSeen'] ?? device['updatedAt']),
       lastGpsUpdate: _asDate(
-        device['lastLocationUpdate'] ??
-            device['lastSeen'] ??
-            device['updatedAt'],
+        device['lastGpsUpdate'] ??
+            device['lastLocationUpdate'] ??
+            device['gpsTimestamp'],
       ),
       latitude: latitude,
       longitude: longitude,

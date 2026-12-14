@@ -11,8 +11,8 @@ import 'parent_device_service.dart';
 
 /// Parent-facing historical GPS query + route reconstruction.
 ///
-/// Live tracking remains on the Child tab; this service is one-shot reads only
-/// (no realtime listeners) so large histories stay responsive.
+/// Uses the same device GPS samples written by Cloud Functions from live
+/// `devices/{id}` updates — not a separate simulated track.
 class LocationHistoryService {
   LocationHistoryService({
     FirebaseFirestore? firestore,
@@ -51,13 +51,42 @@ class LocationHistoryService {
         .toList();
   }
 
-  /// Manila calendar day bounds → UTC query window.
+  /// Manila calendar day → UTC query window (timezone-independent).
+  ///
+  /// Interprets [localDay]'s y/m/d as an Asia/Manila calendar date, not the
+  /// device's local zone. Avoids the previous bug where PH phones subtracted
+  /// 8h from an already-Manila local midnight (double offset → wrong day).
   static ({DateTime startUtc, DateTime endUtc}) dayBoundsUtc(DateTime localDay) {
-    final startManila = DateTime(localDay.year, localDay.month, localDay.day);
-    // Manila = UTC+8 → UTC = local wall − 8h for naive Manila calendar days.
-    final startUtc = startManila.subtract(const Duration(hours: 8)).toUtc();
+    final startUtc = DateTime.utc(
+      localDay.year,
+      localDay.month,
+      localDay.day,
+    ).subtract(const Duration(hours: 8));
     final endUtc = startUtc.add(const Duration(days: 1));
     return (startUtc: startUtc, endUtc: endUtc);
+  }
+
+  bool _belongsToDevice(LocationHistoryPoint p, ManagedDevice device) {
+    final pointDevice =
+        (p.deviceId.isNotEmpty ? p.deviceId : p.deviceDocId).trim();
+    if (pointDevice.isEmpty) {
+      // Device subcollection docs are already scoped by path; empty id OK there.
+      return true;
+    }
+    return pointDevice == device.deviceId.trim() ||
+        pointDevice == device.deviceDocId.trim();
+  }
+
+  List<LocationHistoryPoint> _sanitize(
+    Iterable<LocationHistoryPoint> raw,
+    ManagedDevice device, {
+    required bool requireDeviceIdMatch,
+  }) {
+    return raw
+        .where((p) => p.isValidCoordinate)
+        .where((p) => p.isAuthoritativeDeviceOrStudentGps)
+        .where((p) => !requireDeviceIdMatch || _belongsToDevice(p, device))
+        .toList();
   }
 
   /// Load history for one device on one calendar day (Manila).
@@ -88,13 +117,15 @@ class LocationHistoryService {
         .limit(limit)
         .get();
 
-    var points = snap.docs
-        .map(LocationHistoryPoint.fromDoc)
-        .where((p) => p.isValidCoordinate)
-        .where((p) => !_isLowQualitySource(p.locationSource))
-        .toList();
+    var points = _sanitize(
+      snap.docs.map(LocationHistoryPoint.fromDoc),
+      device,
+      // Path already scopes to devices/{deviceDocId}; still drop wrong deviceId.
+      requireDeviceIdMatch: true,
+    );
 
     // Fallback: older student-scoped history when device subcollection is empty.
+    // Never mix Device 001 and Device 002 — require matching device id.
     if (points.isEmpty && device.studentUid.trim().isNotEmpty) {
       final studentSnap = await _firestore
           .collection('users')
@@ -108,18 +139,18 @@ class LocationHistoryService {
           .orderBy('recordedAt')
           .limit(limit)
           .get();
-      points = studentSnap.docs
-          .map(LocationHistoryPoint.fromDoc)
-          .where((p) => p.isValidCoordinate)
-          .where((p) {
-            final pointDevice =
-                (p.deviceId.isNotEmpty ? p.deviceId : p.deviceDocId).trim();
-            if (pointDevice.isEmpty) return true;
-            return pointDevice == device.deviceId ||
-                pointDevice == device.deviceDocId;
-          })
-          .where((p) => !_isLowQualitySource(p.locationSource))
-          .toList();
+      points = _sanitize(
+        studentSnap.docs.map(LocationHistoryPoint.fromDoc),
+        device,
+        requireDeviceIdMatch: true,
+      ).where((p) {
+        final pointDevice =
+            (p.deviceId.isNotEmpty ? p.deviceId : p.deviceDocId).trim();
+        // Student fallback must identify the device — never absorb another tracker.
+        if (pointDevice.isEmpty) return false;
+        return pointDevice == device.deviceId ||
+            pointDevice == device.deviceDocId;
+      }).toList();
     }
 
     return reconstructRoute(points);
@@ -144,7 +175,9 @@ class LocationHistoryService {
     for (final doc in snap.docs) {
       final point = LocationHistoryPoint.fromDoc(doc);
       if (!point.isValidCoordinate) continue;
-      final manila = point.recordedAt.toUtc().add(const Duration(hours: 8));
+      if (!point.isAuthoritativeDeviceOrStudentGps) continue;
+      if (!_belongsToDevice(point, device)) continue;
+      final manila = point.effectiveAt.toUtc().add(const Duration(hours: 8));
       dates.add(DateTime(manila.year, manila.month, manila.day));
     }
     return dates;
@@ -152,21 +185,22 @@ class LocationHistoryService {
 
   /// Pure reconstruction used by UI and unit tests.
   ///
-  /// Also classifies [StayDetectionConfig]-based STAY / MOVEMENT events from
-  /// the same GPS samples (does not invent coordinates).
+  /// Stay / movement events are derived from the same GPS samples shown on the
+  /// map (does not invent coordinates for the route).
   static LocationHistoryRoute reconstructRoute(
     List<LocationHistoryPoint> raw, {
     StayDetectionConfig? stayConfig,
   }) {
     final sorted = List<LocationHistoryPoint>.from(raw)
-      ..sort((a, b) => a.recordedAt.compareTo(b.recordedAt));
+      ..sort((a, b) => a.effectiveAt.compareTo(b.effectiveAt));
 
     final deduped = <LocationHistoryPoint>[];
     for (final point in sorted) {
       if (!point.isValidCoordinate) continue;
+      if (!point.isAuthoritativeDeviceOrStudentGps) continue;
       if (deduped.isNotEmpty) {
         final prev = deduped.last;
-        final dt = point.recordedAt.difference(prev.recordedAt).abs();
+        final dt = point.effectiveAt.difference(prev.effectiveAt).abs();
         final dist = ProximityCalculator.haversineMeters(
           lat1: prev.latitude,
           lon1: prev.longitude,
@@ -202,7 +236,7 @@ class LocationHistoryService {
     for (var i = 1; i < deduped.length; i++) {
       final prev = deduped[i - 1];
       final next = deduped[i];
-      final dt = next.recordedAt.difference(prev.recordedAt);
+      final dt = next.effectiveAt.difference(prev.effectiveAt);
       final dist = ProximityCalculator.haversineMeters(
         lat1: prev.latitude,
         lon1: prev.longitude,
@@ -241,7 +275,7 @@ class LocationHistoryService {
 
     final first = deduped.first;
     final last = deduped.last;
-    final duration = last.recordedAt.difference(first.recordedAt);
+    final duration = last.effectiveAt.difference(first.effectiveAt);
     final distanceSufficient =
         distanceableLegs >= 1 && deduped.length >= minPointsForDistance;
 
@@ -291,13 +325,6 @@ class LocationHistoryService {
             totalMoveSeconds > 0 ? Duration(seconds: totalMoveSeconds) : null,
       ),
     );
-  }
-
-  static bool _isLowQualitySource(String source) {
-    final src = source.trim().toLowerCase();
-    // Keep history focused on GNSS / phone GPS; LBS tower pins distort routes.
-    if (src.contains('lbs') || src.contains('cell')) return true;
-    return false;
   }
 
   /// Throttle constants mirrored for documentation / client-side helpers.

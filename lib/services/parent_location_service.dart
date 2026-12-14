@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 
+import '../config/app_config.dart';
+import '../utils/proximity_calculator.dart';
+
 /// Independent parent-phone GPS stream (never uses child/device coordinates).
 ///
 /// Foreground tracking only. Call [stop] when live tracking is disabled or
@@ -145,8 +148,9 @@ class ParentLocationService {
 
   /// Start continuous parent GPS updates. Safe to call repeatedly.
   Future<bool> start({
-    int distanceFilterMeters = 3,
+    int? distanceFilterMeters,
   }) async {
+    final filter = distanceFilterMeters ?? (kIsWeb ? 0 : 3);
     final state = await requestPermission();
     if (state != ParentGpsPermissionState.granted) {
       _tracking = false;
@@ -168,11 +172,11 @@ class ParentLocationService {
       final settings = kIsWeb
           ? LocationSettings(
               accuracy: LocationAccuracy.high,
-              distanceFilter: distanceFilterMeters,
+              distanceFilter: filter,
             )
           : AndroidSettings(
               accuracy: LocationAccuracy.bestForNavigation,
-              distanceFilter: distanceFilterMeters,
+              distanceFilter: filter,
               intervalDuration: const Duration(seconds: 2),
               forceLocationManager: false,
             );
@@ -198,7 +202,7 @@ class ParentLocationService {
         _subscription = Geolocator.getPositionStream(
           locationSettings: LocationSettings(
             accuracy: LocationAccuracy.bestForNavigation,
-            distanceFilter: distanceFilterMeters,
+            distanceFilter: filter,
           ),
         ).listen(
           (position) {
@@ -236,13 +240,31 @@ class ParentLocationService {
   void _publish(ParentLocationFix fix) {
     // Prefer a more accurate/newer fix when replacing.
     final previous = _latest;
-    if (previous != null &&
-        previous.isValid &&
-        fix.accuracyMeters > previous.accuracyMeters + 40 &&
-        DateTime.now().difference(previous.receivedAt) <
-            const Duration(seconds: 20)) {
-      // Ignore a sudden much-worse reading (common IP/cell jump on web).
-      return;
+    if (previous != null && previous.isValid) {
+      final age = DateTime.now().difference(previous.receivedAt);
+      if (fix.accuracyMeters > previous.accuracyMeters + 40 &&
+          age < const Duration(seconds: 20)) {
+        // Ignore a sudden much-worse reading (common IP/cell jump on web).
+        return;
+      }
+      // Reject impossible teleport jumps while keeping genuine movement.
+      if (age < const Duration(seconds: 8)) {
+        final jumped = ProximityCalculator.haversineMeters(
+          lat1: previous.latitude,
+          lon1: previous.longitude,
+          lat2: fix.latitude,
+          lon2: fix.longitude,
+        );
+        final maxJump = AppConfig.liveParentMaxJumpMeters.toDouble();
+        if (jumped > maxJump &&
+            fix.accuracyMeters >= previous.accuracyMeters) {
+          debugPrint(
+            'ParentLocationService: rejected ${jumped.round()}m jump '
+            '(±${fix.accuracyMeters.round()}m)',
+          );
+          return;
+        }
+      }
     }
     _latest = fix;
     if (!_controller.isClosed) _controller.add(fix);
@@ -266,10 +288,24 @@ class ParentLocationService {
     if (requireRecentPlatform && !_isRecentPlatformFix(position)) {
       return null;
     }
+    // Stream updates: reject stale platform caches presented as "live".
+    if (!allowCoarse && !_isRecentPlatformFix(position)) {
+      // Allow slightly older readings outdoors, but not multi-minute caches.
+      try {
+        final age = DateTime.now().difference(position.timestamp);
+        if (!age.isNegative && age > const Duration(minutes: 5)) {
+          return null;
+        }
+      } catch (_) {}
+    }
     final now = DateTime.now();
+    final lat = position.latitude;
+    final lng = position.longitude;
+    // Guard against NaN / swapped absurd values without altering order.
+    if (!lat.isFinite || !lng.isFinite) return null;
     final fix = ParentLocationFix(
-      latitude: position.latitude,
-      longitude: position.longitude,
+      latitude: lat,
+      longitude: lng,
       accuracyMeters: position.accuracy.isFinite ? position.accuracy : 9999,
       timestamp: position.timestamp,
       receivedAt: now,

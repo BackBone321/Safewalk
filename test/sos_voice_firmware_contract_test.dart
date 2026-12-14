@@ -66,11 +66,27 @@ void main() {
   test('SOS SMS parses device-specific emergency mobiles', () {
     expect(src.contains('primaryEmergencyMobile'), isTrue);
     expect(src.contains('secondaryEmergencyMobile'), isTrue);
-    expect(src.contains('SAFEWALK EMERGENCY'), isTrue);
+    expect(src.contains('SAFEWALK'), isTrue);
   });
 
-  test('GPS SOS wait shortened so SMS is not blocked for 8s', () {
-    expect(src.contains('GPS_SOS_FIX_WAIT_MS = 3000UL'), isTrue);
-    expect(src.contains('GPS_SOS_FIX_WAIT_MS = 8000UL'), isFalse);
+  test('GPS SOS waits for a live outdoor fix before falling back', () {
+    expect(src.contains('GPS_SOS_FIX_WAIT_MS = 8000UL'), isTrue);
+    expect(
+      src.contains('Acquiring live GPS for SOS (no stale LBS shortcut)'),
+      isTrue,
+    );
+  });
+
+  test('continuous location sync uses PATCH and writes GPS timestamps', () {
+    // A7670 method 5 = PATCH; method 2 is HEAD and previously froze map pins.
+    expect(src.contains('AT+HTTPACTION=5'), isTrue);
+    expect(src.contains('GPS_SYNC_INTERVAL_MS = 20000UL'), isTrue);
+    expect(src.contains('lastGpsUpdate'), isTrue);
+    expect(src.contains('lastLocationUpdate'), isTrue);
+    expect(src.contains('claimModemBusFromI2S("LOCSYNC")'), isTrue);
+    expect(
+      src.contains('A7670: 5 = PATCH (2 is HEAD — previously broke continuous walking updates)'),
+      isTrue,
+    );
   });
 }

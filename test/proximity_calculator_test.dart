@@ -28,7 +28,9 @@ void main() {
 
   group('ProximityCalculator bands + hysteresis', () {
     test('classifies bands', () {
-      final calc = ProximityCalculator();
+      final calc = ProximityCalculator(
+        thresholds: const ProximityThresholds(sameAreaSlackMeters: 0),
+      );
       expect(calc.bandForDistance(50), ProximityBand.veryNear);
       expect(calc.bandForDistance(100), ProximityBand.veryNear);
       expect(calc.bandForDistance(101), ProximityBand.nearby);
@@ -36,6 +38,30 @@ void main() {
       expect(calc.bandForDistance(501), ProximityBand.far);
       expect(calc.bandForDistance(1000), ProximityBand.far);
       expect(calc.bandForDistance(1001), ProximityBand.away);
+    });
+
+    test('same-area when within combined GPS accuracy', () {
+      final calc = ProximityCalculator(
+        thresholds: const ProximityThresholds(
+          sameAreaSlackMeters: 10,
+          defaultAccuracyMeters: 25,
+        ),
+      );
+      // Combined accuracy = 20 + 20 + 10 = 50 m
+      final result = calc.evaluate(
+        parentLat: 8.4615,
+        parentLng: 123.8040,
+        childLat: 8.4615,
+        childLng: 123.8040,
+        parentFresh: true,
+        childFresh: true,
+        parentAccuracyMeters: 20,
+        childAccuracyMeters: 20,
+      );
+      expect(result.distanceMeters, closeTo(0, 0.01));
+      expect(result.withinGpsUncertainty, isTrue);
+      expect(result.band, ProximityBand.sameArea);
+      expect(result.label, contains('Same area'));
     });
 
     test('hysteresis prevents flicker near 100 m', () {
@@ -56,7 +82,7 @@ void main() {
       );
     });
 
-    test('unavailable when either fix is stale or missing', () {
+    test('unavailable when coords missing', () {
       final calc = ProximityCalculator();
       final missing = calc.evaluate(
         parentLat: 14.6,
@@ -67,7 +93,10 @@ void main() {
         childFresh: true,
       );
       expect(missing.band, ProximityBand.unavailable);
+    });
 
+    test('requireFresh blocks stale live comparisons', () {
+      final calc = ProximityCalculator();
       final stale = calc.evaluate(
         parentLat: 14.6,
         parentLng: 120.98,
@@ -75,9 +104,28 @@ void main() {
         childLng: 120.98,
         parentFresh: true,
         childFresh: false,
+        requireFresh: true,
       );
       expect(stale.band, ProximityBand.unavailable);
       expect(stale.isAvailable, isFalse);
+    });
+
+    test('stale child still yields labeled last-known distance', () {
+      final calc = ProximityCalculator();
+      final stale = calc.evaluate(
+        parentLat: 8.4615,
+        parentLng: 123.8040,
+        childLat: 8.4625,
+        childLng: 123.8040,
+        parentFresh: true,
+        childFresh: false,
+        requireFresh: false,
+        parentAccuracyMeters: 15,
+        childAccuracyMeters: 15,
+      );
+      expect(stale.isAvailable, isTrue);
+      expect(stale.liveComparison, isFalse);
+      expect(stale.label, startsWith('Last known'));
     });
 
     test('formats distance', () {

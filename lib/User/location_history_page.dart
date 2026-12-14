@@ -256,14 +256,20 @@ class _LocationHistoryPageState extends State<LocationHistoryPage> {
                     ? 'Last recorded'
                     : 'Point ${i + 1}',
             snippet:
-                '${ManilaTime.formatTime(p.recordedAt)}\n'
+                '${ManilaTime.formatTime(p.effectiveAt)}\n'
                 '${p.latitude.toStringAsFixed(5)}, ${p.longitude.toStringAsFixed(5)}'
-                '${p.accuracy != null ? '\n±${p.accuracy!.round()} m' : ''}',
+                '${p.accuracy != null ? '\n±${p.accuracy!.round()} m' : ''}'
+                '\n${p.sourceLabel}',
           ),
-          onTap: () => setState(() {
-            _selectedPointIndex = i;
-            _selectedStayIndex = null;
-          }),
+          onTap: () async {
+            setState(() {
+              _selectedPointIndex = i;
+              _selectedStayIndex = null;
+            });
+            await _mapController?.animateCamera(
+              CameraUpdate.newLatLngZoom(p.latLng, 17),
+            );
+          },
           zIndex: selected ? 2 : 1,
         ),
       );
@@ -286,12 +292,18 @@ class _LocationHistoryPageState extends State<LocationHistoryPage> {
             snippet:
                 'Arrived ${stay.arrivalTime != null ? ManilaTime.formatTime(stay.arrivalTime!) : '—'}\n'
                 'Departed ${stay.departureTime != null ? ManilaTime.formatTime(stay.departureTime!) : '—'}\n'
-                '${_formatDuration(stay.duration)} · ${stay.statusLabel}',
+                '${_formatDuration(stay.duration)} · ${stay.statusLabel}\n'
+                '${stay.latitude.toStringAsFixed(5)}, ${stay.longitude.toStringAsFixed(5)}',
           ),
-          onTap: () => setState(() {
-            _selectedStayIndex = s;
-            _selectedPointIndex = null;
-          }),
+          onTap: () async {
+            setState(() {
+              _selectedStayIndex = s;
+              _selectedPointIndex = null;
+            });
+            await _mapController?.animateCamera(
+              CameraUpdate.newLatLngZoom(stay.latLng, 17),
+            );
+          },
           zIndex: selected ? 4 : 3,
         ),
       );
@@ -325,6 +337,25 @@ class _LocationHistoryPageState extends State<LocationHistoryPage> {
           width: 4,
         ),
       );
+      // Gap indicator: dashed connector between disconnected recording segments
+      // (visual only — not counted as movement distance).
+      if (s + 1 < route.segments.length) {
+        final nextSeg = route.segments[s + 1];
+        if (nextSeg.isEmpty) continue;
+        lines.add(
+          Polyline(
+            polylineId: PolylineId('gap_$s'),
+            points: [segment.last.latLng, nextSeg.first.latLng],
+            color: const Color(0xFF9CA3AF),
+            width: 2,
+            patterns: [
+              PatternItem.dash(12),
+              PatternItem.gap(8),
+            ],
+            geodesic: true,
+          ),
+        );
+      }
     }
     return lines;
   }
@@ -641,7 +672,7 @@ class _LocationHistoryPageState extends State<LocationHistoryPage> {
                   ),
                 ),
                 title: Text(
-                  ManilaTime.formatTime(p.recordedAt),
+                  ManilaTime.formatTime(p.effectiveAt),
                   style: TextStyle(
                     fontFamily: _bf,
                     fontWeight: FontWeight.w600,
@@ -800,29 +831,34 @@ class _LocationHistoryPageState extends State<LocationHistoryPage> {
             'First recorded',
             summary.first == null
                 ? '—'
-                : ManilaTime.formatDateTime(summary.first!.recordedAt),
+                : ManilaTime.formatDateTime(summary.first!.effectiveAt),
           ),
           _summaryRow(
             'Last recorded',
             summary.last == null
                 ? '—'
-                : ManilaTime.formatDateTime(summary.last!.recordedAt),
+                : ManilaTime.formatDateTime(summary.last!.effectiveAt),
           ),
           _summaryRow(
             'Start coordinates',
             summary.first == null
                 ? '—'
-                : '${summary.first!.latitude.toStringAsFixed(5)}, '
-                    '${summary.first!.longitude.toStringAsFixed(5)}',
+                : '${summary.first!.latitude.toStringAsFixed(6)}, '
+                    '${summary.first!.longitude.toStringAsFixed(6)}',
           ),
           _summaryRow(
             'End coordinates',
             summary.last == null
                 ? '—'
-                : '${summary.last!.latitude.toStringAsFixed(5)}, '
-                    '${summary.last!.longitude.toStringAsFixed(5)}',
+                : '${summary.last!.latitude.toStringAsFixed(6)}, '
+                    '${summary.last!.longitude.toStringAsFixed(6)}',
           ),
           _summaryRow('Valid GPS records', '${summary.validPointCount}'),
+          _summaryRow(
+            'Recording segments',
+            '${summary.segmentCount}'
+                '${summary.hasGaps ? ' (gaps present)' : ''}',
+          ),
           _summaryRow('Recording period', durationText),
           _summaryRow('Distance traveled', distanceText),
           _summaryRow('Stay events (≥5 min)', '${summary.stayCount}'),
@@ -849,7 +885,8 @@ class _LocationHistoryPageState extends State<LocationHistoryPage> {
               padding: const EdgeInsets.only(top: 8),
               child: Text(
                 'Recording gaps detected (${summary.segmentCount} segments). '
-                'Disconnected segments and missing GPS are not counted as stays.',
+                'Grey dashed lines mark gaps only — they are not traveled routes. '
+                'Distance and stays ignore missing GPS intervals.',
                 style: TextStyle(
                   fontFamily: _bf,
                   fontSize: 12,
@@ -903,6 +940,11 @@ class _LocationHistoryPageState extends State<LocationHistoryPage> {
             'Status: ${stay.statusLabel}',
             style: TextStyle(fontFamily: _bf, color: AppColors.textSub),
           ),
+          Text(
+            'Coordinates: ${stay.latitude.toStringAsFixed(6)}, '
+            '${stay.longitude.toStringAsFixed(6)}',
+            style: TextStyle(fontFamily: _bf, color: AppColors.textMain),
+          ),
         ],
       ),
     );
@@ -930,11 +972,11 @@ class _LocationHistoryPageState extends State<LocationHistoryPage> {
           ),
           const SizedBox(height: 4),
           Text(
-            'Date: ${ManilaTime.formatDate(p.recordedAt)}',
+            'Date: ${ManilaTime.formatDate(p.effectiveAt)}',
             style: TextStyle(fontFamily: _bf, color: AppColors.textMain),
           ),
           Text(
-            'Time: ${ManilaTime.formatTime(p.recordedAt)}',
+            'Time: ${ManilaTime.formatTime(p.effectiveAt)} (${ManilaTime.zoneLabel})',
             style: TextStyle(fontFamily: _bf, color: AppColors.textMain),
           ),
           Text(
@@ -944,6 +986,14 @@ class _LocationHistoryPageState extends State<LocationHistoryPage> {
           Text(
             'Lng: ${p.longitude.toStringAsFixed(6)}',
             style: TextStyle(fontFamily: _bf, color: AppColors.textMain),
+          ),
+          Text(
+            'Source: ${p.sourceLabel}',
+            style: TextStyle(fontFamily: _bf, color: AppColors.textMain),
+          ),
+          Text(
+            'Device: ${p.deviceId.isNotEmpty ? p.deviceId : p.deviceDocId}',
+            style: TextStyle(fontFamily: _bf, color: AppColors.textSub),
           ),
           if (p.accuracy != null)
             Text(

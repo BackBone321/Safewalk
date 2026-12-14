@@ -68,7 +68,7 @@ class StayDetector {
   }) {
     final cfg = config ?? StayDetectionConfig.fromAppConfig();
     final points = List<LocationHistoryPoint>.from(raw)
-      ..sort((a, b) => a.recordedAt.compareTo(b.recordedAt));
+      ..sort((a, b) => a.effectiveAt.compareTo(b.effectiveAt));
 
     if (points.isEmpty) {
       return const StayDetectionResult(stays: [], movements: []);
@@ -91,7 +91,9 @@ class StayDetector {
       var centerLat = start.latitude;
       var centerLng = start.longitude;
       var weight = 1;
-      final arrival = start.recordedAt;
+      // Cluster membership for snapping the map pin to a real GPS sample.
+      final cluster = <LocationHistoryPoint>[start];
+      final arrival = start.effectiveAt;
       var lastInside = start;
       var confirmed = false;
       LocationHistoryEvent? openStay;
@@ -99,14 +101,14 @@ class StayDetector {
 
       while (j < points.length) {
         final p = points[j];
-        final gap = p.recordedAt.difference(lastInside.recordedAt);
+        final gap = p.effectiveAt.difference(lastInside.effectiveAt);
 
         if (gap > cfg.maxGpsGap) {
           if (confirmed && openStay != null) {
             stays.add(
               _finalizeStay(
                 openStay,
-                departure: lastInside.recordedAt,
+                departure: lastInside.effectiveAt,
                 status: StayStatus.interrupted,
               ),
             );
@@ -127,21 +129,24 @@ class StayDetector {
             confirmed ? cfg.exitRadiusMeters : cfg.stayRadiusMeters;
 
         if (dist <= radius) {
-          // Still in area — fold into cluster center.
+          // Still in area — fold into cluster center (noise smoothing only).
           weight++;
           centerLat = ((centerLat * (weight - 1)) + p.latitude) / weight;
           centerLng = ((centerLng * (weight - 1)) + p.longitude) / weight;
           lastInside = p;
+          cluster.add(p);
 
-          final dwell = lastInside.recordedAt.difference(arrival);
+          final dwell = lastInside.effectiveAt.difference(arrival);
+          // Map pin must be an actual recorded point, not the smoothed center.
+          final pin = _nearestRecordedPoint(cluster, centerLat, centerLng);
           if (!confirmed && dwell >= cfg.minStay) {
             confirmed = true;
             if (movementOrigin != null) {
               final moved = ProximityCalculator.haversineMeters(
                 lat1: movementOrigin.latitude,
                 lon1: movementOrigin.longitude,
-                lat2: centerLat,
-                lon2: centerLng,
+                lat2: pin.latitude,
+                lon2: pin.longitude,
               );
               if (moved >= 5) {
                 movements.add(
@@ -153,13 +158,13 @@ class StayDetector {
                     parentId: parentId,
                     latitude: movementOrigin.latitude,
                     longitude: movementOrigin.longitude,
-                    endLatitude: centerLat,
-                    endLongitude: centerLng,
-                    movementStartTime: movementOrigin.recordedAt,
+                    endLatitude: pin.latitude,
+                    endLongitude: pin.longitude,
+                    movementStartTime: movementOrigin.effectiveAt,
                     movementEndTime: arrival,
                     estimatedDistanceMeters: moved,
                     durationSeconds: arrival
-                        .difference(movementOrigin.recordedAt)
+                        .difference(movementOrigin.effectiveAt)
                         .inSeconds
                         .clamp(0, 86400 * 7),
                   ),
@@ -173,10 +178,10 @@ class StayDetector {
               deviceId: deviceId.isNotEmpty ? deviceId : start.deviceId,
               studentId: studentId,
               parentId: parentId,
-              latitude: centerLat,
-              longitude: centerLng,
+              latitude: pin.latitude,
+              longitude: pin.longitude,
               arrivalTime: arrival,
-              departureTime: lastInside.recordedAt,
+              departureTime: lastInside.effectiveAt,
               durationSeconds: dwell.inSeconds,
               gpsAccuracy: lastInside.accuracy ?? start.accuracy,
               status: StayStatus.ongoing,
@@ -188,10 +193,10 @@ class StayDetector {
               deviceId: openStay.deviceId,
               studentId: openStay.studentId,
               parentId: openStay.parentId,
-              latitude: centerLat,
-              longitude: centerLng,
+              latitude: pin.latitude,
+              longitude: pin.longitude,
               arrivalTime: arrival,
-              departureTime: lastInside.recordedAt,
+              departureTime: lastInside.effectiveAt,
               durationSeconds: dwell.inSeconds,
               gpsAccuracy: lastInside.accuracy ?? openStay.gpsAccuracy,
               status: StayStatus.ongoing,
@@ -203,10 +208,11 @@ class StayDetector {
 
         // Left the geographical area.
         if (confirmed && openStay != null) {
+          final pin = _nearestRecordedPoint(cluster, centerLat, centerLng);
           stays.add(
             _finalizeStay(
-              openStay.copyWithCenter(centerLat, centerLng),
-              departure: lastInside.recordedAt,
+              openStay.copyWithCenter(pin.latitude, pin.longitude),
+              departure: lastInside.effectiveAt,
               status: StayStatus.completed,
             ),
           );
@@ -221,11 +227,11 @@ class StayDetector {
 
       if (j >= points.length) {
         if (confirmed && openStay != null) {
-          // Day/stream ended still inside — completed with last inside time.
+          final pin = _nearestRecordedPoint(cluster, centerLat, centerLng);
           stays.add(
             _finalizeStay(
-              openStay.copyWithCenter(centerLat, centerLng),
-              departure: lastInside.recordedAt,
+              openStay.copyWithCenter(pin.latitude, pin.longitude),
+              departure: lastInside.effectiveAt,
               status: StayStatus.completed,
             ),
           );
@@ -249,7 +255,7 @@ class StayDetector {
         lon2: last.longitude,
       );
       if (moved >= 5 &&
-          last.recordedAt.isAfter(movementOrigin.recordedAt)) {
+          last.effectiveAt.isAfter(movementOrigin.effectiveAt)) {
         movements.add(
           LocationHistoryEvent(
             id: nextId('mov'),
@@ -261,12 +267,12 @@ class StayDetector {
             longitude: movementOrigin.longitude,
             endLatitude: last.latitude,
             endLongitude: last.longitude,
-            movementStartTime: movementOrigin.recordedAt,
-            movementEndTime: last.recordedAt,
+            movementStartTime: movementOrigin.effectiveAt,
+            movementEndTime: last.effectiveAt,
             estimatedDistanceMeters: moved,
             durationSeconds: last
-                .recordedAt
-                .difference(movementOrigin.recordedAt)
+                .effectiveAt
+                .difference(movementOrigin.effectiveAt)
                 .inSeconds
                 .clamp(0, 86400 * 7),
           ),
@@ -275,6 +281,29 @@ class StayDetector {
     }
 
     return StayDetectionResult(stays: stays, movements: movements);
+  }
+
+  /// Prefer a real GPS sample for map pins (never invent a coordinate).
+  static LocationHistoryPoint _nearestRecordedPoint(
+    List<LocationHistoryPoint> cluster,
+    double centerLat,
+    double centerLng,
+  ) {
+    var best = cluster.first;
+    var bestDist = double.infinity;
+    for (final p in cluster) {
+      final d = ProximityCalculator.haversineMeters(
+        lat1: centerLat,
+        lon1: centerLng,
+        lat2: p.latitude,
+        lon2: p.longitude,
+      );
+      if (d < bestDist) {
+        bestDist = d;
+        best = p;
+      }
+    }
+    return best;
   }
 
   static LocationHistoryEvent _finalizeStay(

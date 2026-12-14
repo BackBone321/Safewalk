@@ -45,10 +45,33 @@ class ParentDeviceService {
     'removal_pending',
   };
 
+  /// Auth UID only — never a phone. Phone-shaped values break
+  /// `ownsDeviceDoc` (location history / events) until healed.
+  static bool _looksLikePhoneUid(String value) {
+    final v = value.trim();
+    if (v.isEmpty) return false;
+    if (GuardianPhone.isValid(v)) return true;
+    if (RegExp(r'^\+?\d{10,15}$').hasMatch(v)) return true;
+    return false;
+  }
+
   String _resolveParentUid(String parentUid) {
+    final authUid =
+        (FirebaseAuth.instance.currentUser?.uid ?? '').trim();
     final trimmed = parentUid.trim();
-    if (trimmed.isNotEmpty) return trimmed;
-    return (FirebaseAuth.instance.currentUser?.uid ?? '').trim();
+    if (authUid.isNotEmpty) {
+      // Prefer live Auth UID when the caller passed a phone by mistake.
+      if (trimmed.isEmpty ||
+          trimmed == authUid ||
+          _looksLikePhoneUid(trimmed)) {
+        return authUid;
+      }
+      return trimmed;
+    }
+    if (trimmed.isNotEmpty && !_looksLikePhoneUid(trimmed)) {
+      return trimmed;
+    }
+    return '';
   }
 
   /// Devices visible to the parent (pending + approved + removal pending).
@@ -345,6 +368,30 @@ class ParentDeviceService {
                   : 'active',
           'updatedAt': FieldValue.serverTimestamp(),
         }, SetOptions(merge: true)));
+      }
+      // Location history rules use devices.parentUid == auth.uid().
+      // A phone (or other wrong owner) on the device doc causes permission-denied
+      // even when the assignment doc id proves ownership.
+      final deviceOwner =
+          (deviceData['parentUid'] ?? '').toString().trim();
+      if (deviceData.isNotEmpty &&
+          resolvedDocId.isNotEmpty &&
+          ownedByDocId &&
+          (deviceOwner.isEmpty ||
+              deviceOwner != uid ||
+              _looksLikePhoneUid(deviceOwner))) {
+        unawaited(_devices.doc(resolvedDocId).set({
+          'parentUid': uid,
+          'registeredByParentUid': uid,
+          'pairedByParentUid': uid,
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true)));
+        deviceData = {
+          ...deviceData,
+          'parentUid': uid,
+          'registeredByParentUid': uid,
+          'pairedByParentUid': uid,
+        };
       }
       if (deviceData.isNotEmpty) {
         await _repairStaleModemClock(
@@ -1820,6 +1867,45 @@ class ParentDeviceService {
       lat: fix.latitude,
       lng: fix.longitude,
       accuracyMeters: fix.accuracyMeters,
+    );
+  }
+
+  /// Stops treating the tracker doc as a frozen parent-phone snapshot so live
+  /// firmware `device_gps` updates can drive Aya's pin again.
+  Future<void> clearPhoneGpsPinForLiveTracking({
+    required String parentUid,
+    required String deviceId,
+  }) async {
+    final uid = parentUid.trim();
+    final dId = deviceId.trim();
+    if (uid.isEmpty || dId.isEmpty) {
+      throw StateError('Parent or device not selected.');
+    }
+
+    final found = await _findDevice(dId);
+    if (found == null) {
+      throw StateError('Device $dId not found.');
+    }
+    final deviceDocId = found.id;
+    final now = FieldValue.serverTimestamp();
+
+    await _devices.doc(deviceDocId).set({
+      'locationSource': 'awaiting_device_gps',
+      'exactGpsPinnedBy': FieldValue.delete(),
+      'exactGpsPinnedAt': FieldValue.delete(),
+      'exactGpsAccuracyMeters': FieldValue.delete(),
+      'updatedAt': now,
+    }, SetOptions(merge: true));
+
+    await _writeAudit(
+      action: 'clear_phone_gps_pin',
+      parentUid: uid,
+      studentUid: '',
+      deviceId: dId,
+      deviceDocId: deviceDocId,
+      details:
+          'Cleared phone_gps_exact — live map will follow Safewalk device GPS',
+      actorUid: uid,
     );
   }
 

@@ -685,7 +685,12 @@ exports.onEmergencyAlertCreated = functions.firestore
             Math.abs(phoneLat) <= 90 &&
             Math.abs(phoneLng) <= 180 &&
             !(Math.abs(phoneLat - 14.5995) < 0.005 && Math.abs(phoneLng - 120.9842) < 0.005);
-          if (phoneValid) {
+          const phoneUpdatedAt = userData &&
+            (userData.lastGpsUpdate || userData.lastLocationUpdate);
+          const phoneAgeMs = phoneUpdatedAt && phoneUpdatedAt.toDate
+            ? (Date.now() - phoneUpdatedAt.toDate().getTime())
+            : Number.POSITIVE_INFINITY;
+          if (phoneValid && phoneAgeMs <= 5 * 60 * 1000) {
             const phoneLabel = `${phoneLat.toFixed(6)}, ${phoneLng.toFixed(6)}`;
             await snapshot.ref.set({
               coordinates: new admin.firestore.GeoPoint(phoneLat, phoneLng),
@@ -698,6 +703,10 @@ exports.onEmergencyAlertCreated = functions.firestore
                 : "",
             }, {merge: true});
             console.log(`Enriched alert ${alertId} with student phone GPS: ${phoneLabel}`);
+          } else if (phoneValid) {
+            console.log(
+              `Skipped stale phone GPS enrich for alert ${alertId} (ageMs=${phoneAgeMs})`
+            );
           }
         } catch (enrichErr) {
           console.error(`Failed to enrich alert ${alertId} with phone GPS:`, enrichErr);
@@ -713,6 +722,9 @@ exports.onEmergencyAlertCreated = functions.firestore
         }
         deviceUpdate.latitude = coordLat;
         deviceUpdate.longitude = coordLng;
+        deviceUpdate.locationSource = "device_gps";
+        deviceUpdate.lastGpsUpdate = admin.firestore.FieldValue.serverTimestamp();
+        deviceUpdate.lastLocationUpdate = admin.firestore.FieldValue.serverTimestamp();
       } else if (!hasValidAlertCoords) {
         try {
           // Prefer student phone coordinates before falling back to device doc.
@@ -727,8 +739,14 @@ exports.onEmergencyAlertCreated = functions.firestore
             const phoneLng = userCoords && typeof userCoords.longitude === "number"
               ? userCoords.longitude
               : (userData && typeof userData.longitude === "number" ? userData.longitude : 0);
+            const phoneUpdatedAt = userData &&
+              (userData.lastGpsUpdate || userData.lastLocationUpdate);
+            const phoneAgeMs = phoneUpdatedAt && phoneUpdatedAt.toDate
+              ? (Date.now() - phoneUpdatedAt.toDate().getTime())
+              : Number.POSITIVE_INFINITY;
             if ((Math.abs(phoneLat) > 0.0001 || Math.abs(phoneLng) > 0.0001) &&
-                Math.abs(phoneLat) <= 90 && Math.abs(phoneLng) <= 180) {
+                Math.abs(phoneLat) <= 90 && Math.abs(phoneLng) <= 180 &&
+                phoneAgeMs <= 5 * 60 * 1000) {
               const phoneLabel = `${phoneLat.toFixed(6)}, ${phoneLng.toFixed(6)}`;
               await snapshot.ref.set({
                 coordinates: new admin.firestore.GeoPoint(phoneLat, phoneLng),
@@ -751,15 +769,32 @@ exports.onEmergencyAlertCreated = functions.firestore
             const devLng = devCoords && typeof devCoords.longitude === "number"
               ? devCoords.longitude
               : (devData && typeof devData.longitude === "number" ? devData.longitude : 0);
-            if (Math.abs(devLat) > 0.0001 || Math.abs(devLng) > 0.0001) {
+            const gpsUpdatedAt = devData &&
+              (devData.lastGpsUpdate || devData.lastLocationUpdate);
+            const gpsAgeMs = gpsUpdatedAt && gpsUpdatedAt.toDate
+              ? (Date.now() - gpsUpdatedAt.toDate().getTime())
+              : Number.POSITIVE_INFINITY;
+            const source = String((devData && (devData.locationSource || devData.gpsSource)) || "")
+              .toLowerCase();
+            const isLbs = source.includes("lbs") || source.includes("cell");
+            // Only backfill from a recent non-LBS device fix — never hours-old cache.
+            if (!isLbs &&
+                gpsAgeMs <= 3 * 60 * 1000 &&
+                (Math.abs(devLat) > 0.0001 || Math.abs(devLng) > 0.0001)) {
               const fallbackLabel = `${devLat.toFixed(6)}, ${devLng.toFixed(6)}`;
               await snapshot.ref.set({
                 coordinates: new admin.firestore.GeoPoint(devLat, devLng),
                 location: fallbackLabel,
                 latitude: devLat,
                 longitude: devLng,
+                locationSource: "device_cache",
+                locationAgeMs: gpsAgeMs,
               }, { merge: true });
-              console.log(`Backfilled alert ${alertId} with valid device coordinates: ${fallbackLabel}`);
+              console.log(`Backfilled alert ${alertId} with recent device coordinates: ${fallbackLabel}`);
+            } else {
+              console.log(
+                `Skipped stale/LBS device backfill for alert ${alertId} (ageMs=${gpsAgeMs}, source=${source})`
+              );
             }
           }
         } catch (backfillErr) {
@@ -857,6 +892,10 @@ function isValidGpsPair(lat, lng) {
   if (lat == null || lng == null) return false;
   if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return false;
   if (Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001) return false;
+  // Reject Manila demo / placeholder seed used elsewhere in Safewalk.
+  if (Math.abs(lat - 14.5995) < 0.005 && Math.abs(lng - 120.9842) < 0.005) {
+    return false;
+  }
   return true;
 }
 
@@ -1050,16 +1089,17 @@ exports.appendDeviceLocationHistory = functions.firestore
     const after = change.after.data() || {};
     const deviceDocId = context.params.deviceId;
 
+    // Ignore heartbeat-only lastSeen/updatedAt changes — those are not GPS moves.
     const locationKeys = [
       "latitude",
       "longitude",
       "lat",
       "lng",
       "lastGpsUpdate",
+      "lastLocationUpdate",
       "locationSource",
       "gpsSource",
-      "lastSeen",
-      "updatedAt",
+      "coordinates",
     ];
     const locationChanged = locationKeys.some(
       (key) => JSON.stringify(before[key]) !== JSON.stringify(after[key])
@@ -1073,8 +1113,34 @@ exports.appendDeviceLocationHistory = functions.firestore
     const source = String(after.locationSource || after.gpsSource || "")
       .toLowerCase()
       .trim();
-    // Skip cell/LBS tower pins — they distort historical routes.
+    // Skip cell/LBS and parent phone pins — they distort historical routes and
+    // diverge from live device GNSS shown on Live Tracking.
     if (source.includes("lbs") || source.includes("cell")) return null;
+    if (source === "phone_gps_exact") return null;
+
+    // Stamp a server clock so Flutter LIVE/STALE does not depend on modem CCLK.
+    // lastGpsServerAt is intentionally not in locationKeys, so this re-entry exits early.
+    const beforeLat = asFiniteNumber(before.latitude ?? before.lat);
+    const beforeLng = asFiniteNumber(before.longitude ?? before.lng);
+    const coordsMoved =
+      !isValidGpsPair(beforeLat, beforeLng) ||
+      Math.abs(beforeLat - lat) > 1e-7 ||
+      Math.abs(beforeLng - lng) > 1e-7;
+    const beforeSource = String(before.locationSource || before.gpsSource || "")
+      .toLowerCase()
+      .trim();
+    if (coordsMoved || beforeSource !== source || !after.lastGpsServerAt) {
+      try {
+        await change.after.ref.update({
+          lastGpsServerAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+      } catch (stampErr) {
+        console.warn(
+          `Failed to stamp lastGpsServerAt for ${deviceDocId}:`,
+          stampErr
+        );
+      }
+    }
 
     const MIN_INTERVAL_MS = 15000;
     const MIN_DISTANCE_M = 25;
@@ -1100,6 +1166,14 @@ exports.appendDeviceLocationHistory = functions.firestore
       }
     }
 
+    // Prefer server GPS stamp when present so history matches live freshness.
+    // Keep modem lastGpsUpdate as gpsTimestamp when it looks plausible.
+    const gpsFixTime =
+      after.lastGpsServerAt ||
+      after.lastGpsUpdate ||
+      after.gpsTimestamp ||
+      admin.firestore.FieldValue.serverTimestamp();
+
     const record = {
       deviceId: String(after.deviceId || deviceDocId),
       deviceDocId,
@@ -1108,13 +1182,13 @@ exports.appendDeviceLocationHistory = functions.firestore
       parentUid: String(after.parentUid || after.registeredByParentUid || ""),
       latitude: lat,
       longitude: lng,
-      accuracy: asFiniteNumber(after.accuracy ?? after.hdop),
+      accuracy: asFiniteNumber(
+        after.accuracy ?? after.hdop ?? after.accuracyMeters
+      ),
       speed: asFiniteNumber(after.speed),
       locationSource: String(after.locationSource || after.gpsSource || ""),
-      gpsTimestamp:
-        after.lastGpsUpdate ||
-        after.gpsTimestamp ||
-        admin.firestore.FieldValue.serverTimestamp(),
+      gpsFixStatus: "valid",
+      gpsTimestamp: gpsFixTime,
       recordedAt: admin.firestore.FieldValue.serverTimestamp(),
       serverTimestamp: admin.firestore.FieldValue.serverTimestamp(),
     };

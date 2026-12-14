@@ -114,4 +114,28 @@ class AppConfig {
     'DEVICE_ONLINE_TIMEOUT_SECONDS',
     defaultValue: 300,
   );
+
+  /// Live child GPS older than this is STALE (not compared as live distance).
+  static const int liveChildGpsStaleSeconds = int.fromEnvironment(
+    'LIVE_CHILD_GPS_STALE_SECONDS',
+    defaultValue: 120,
+  );
+
+  /// Extra meters added to parent+child accuracy when deciding "same area".
+  static const int liveGpsSameAreaSlackMeters = int.fromEnvironment(
+    'LIVE_GPS_SAME_AREA_SLACK_METERS',
+    defaultValue: 15,
+  );
+
+  /// Default assumed accuracy when a source does not report horizontal accuracy.
+  static const int liveGpsDefaultAccuracyMeters = int.fromEnvironment(
+    'LIVE_GPS_DEFAULT_ACCURACY_METERS',
+    defaultValue: 50,
+  );
+
+  /// Reject live parent stream jumps larger than this (meters) in a short window.
+  static const int liveParentMaxJumpMeters = int.fromEnvironment(
+    'LIVE_PARENT_MAX_JUMP_METERS',
+    defaultValue: 400,
+  );
 }

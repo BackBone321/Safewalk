@@ -1756,11 +1756,11 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
       final locationSettings = kIsWeb
           ? const LocationSettings(
               accuracy: LocationAccuracy.high,
-              distanceFilter: 5,
+              distanceFilter: 0,
             )
           : const LocationSettings(
               accuracy: LocationAccuracy.bestForNavigation,
-              distanceFilter: 5,
+              distanceFilter: 3,
             );
       _positionStreamSub = Geolocator.getPositionStream(
         locationSettings: locationSettings,
@@ -1808,7 +1808,10 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
         'latitude': point.latitude,
         'longitude': point.longitude,
         'locationText': label,
+        'locationSource': 'phone_gps',
+        'accuracyMeters': _phoneGpsAccuracyMeters,
         'lastLocationUpdate': FieldValue.serverTimestamp(),
+        'lastGpsUpdate': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true));
     } catch (e) {
       debugPrint('Failed to sync location to Firestore: $e');

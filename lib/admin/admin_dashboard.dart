@@ -12,7 +12,6 @@ import 'package:geolocator/geolocator.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'add_device_page.dart';
 import 'admin_device_requests_panel.dart';
-import 'movement_history_page.dart';
 import '../auth/auth_service.dart';
 import '../login_dashboard/login_page.dart';
 import '../main.dart' show themeController;
@@ -75,8 +74,6 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
     _AdminMenuItem('Emergency Alerts', Icons.warning_amber_rounded),
     _AdminMenuItem('Login Activity', Icons.login_outlined),
     _AdminMenuItem('Reports', Icons.assessment_outlined),
-    _AdminMenuItem('Movement History Reports', Icons.timeline_outlined),
-    _AdminMenuItem('Emergency Settings', Icons.tune_outlined),
     _AdminMenuItem('Logout', Icons.logout_rounded),
   ];
 
@@ -696,15 +693,15 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         locationSource == 'device_lbs' ||
         triggeredBy == 'iot_device';
 
-    // Phone SOS must keep the alert's phone GPS. Only IoT/device alerts follow
-    // the tracker pin. Never steal coordinates from an unrelated device.
+    // Prefer the alert snapshot so SOS shows the coordinates that were sent.
+    // Only fall back to live device/student pins when the alert has no valid fix.
     final LatLng? resolved;
     if (preferPhoneAlert && alertValid) {
       resolved = directAlertPoint;
-    } else if (preferDeviceAlert && deviceValid) {
-      resolved = devicePoint;
     } else if (alertValid) {
       resolved = directAlertPoint;
+    } else if (preferDeviceAlert && deviceValid) {
+      resolved = devicePoint;
     } else if (preferDeviceAlert && studentValid) {
       resolved = studentPoint;
     } else {
@@ -1360,12 +1357,6 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
         return _buildLoginActivity();
       case 'Reports':
         return _buildReportsPanel();
-      case 'Movement History Reports':
-        return MovementHistoryReportsPage(
-          systemAdminService: _systemAdminService,
-        );
-      case 'Emergency Settings':
-        return const _EmergencySettingsPanel();
       default:
         return _buildUserManagement();
     }
@@ -4123,8 +4114,7 @@ class _AdminReportsBodyState extends State<_AdminReportsBody> {
       children: [
         Text(
           'Generate system summaries as structured PDF or DOCX. '
-          'Exports include every device registered by a parent account. '
-          'For student GPS trails, open Movement History Reports.',
+          'Exports include every device registered by a parent account.',
           style: TextStyle(fontFamily: 'JosefinSans', color: AppColors.textSub),
         ),
         const SizedBox(height: 16),
@@ -4274,15 +4264,6 @@ class _AdminReportsBodyState extends State<_AdminReportsBody> {
               ],
             );
           },
-        ),
-        const SizedBox(height: 20),
-        Text(
-          'Tip: use the Movement History Reports menu for filtered GPS trails, map view, and PDF/DOCX movement exports.',
-          style: TextStyle(
-            fontFamily: 'JosefinSans',
-            fontSize: 12,
-            color: AppColors.textSub,
-          ),
         ),
       ],
     );

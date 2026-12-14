@@ -23,6 +23,8 @@ Future<void> main() async {
   runApp(SafewalkApp(themeController: themeController));
 }
 
+
+
 class SafewalkApp extends StatelessWidget {
   const SafewalkApp({super.key, required this.themeController});
 

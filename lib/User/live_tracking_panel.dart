@@ -6,6 +6,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 
+import '../config/app_config.dart';
 import '../services/parent_location_service.dart';
 import '../services/reverse_geocode_service.dart';
 import '../services/road_route_service.dart';
@@ -27,6 +28,8 @@ class LiveTrackingPanel extends StatefulWidget {
     required this.childLocationSharingEnabled,
     required this.deviceStatus,
     this.childLocationSource = 'none',
+    this.childAccuracyMeters,
+    this.childLocationRevision = 0,
     this.sosMarkers = const <Marker>{},
     this.sosCircles = const <Circle>{},
     this.trackingEnabled = true,
@@ -34,6 +37,8 @@ class LiveTrackingPanel extends StatefulWidget {
     this.fullscreenMode = false,
     this.onRefreshChild,
     this.onPinDeviceToMyGps,
+    this.onUseLiveDeviceGps,
+    this.childIsParentPinned = false,
     this.overlayTopTrailing,
     this.webMapFallback,
   });
@@ -48,6 +53,10 @@ class LiveTrackingPanel extends StatefulWidget {
   final String deviceStatus;
   /// Firestore/firmware source: fresh_gps, phone_gps, lbs_approximate, …
   final String childLocationSource;
+  /// Horizontal accuracy from child phone / device when reported.
+  final double? childAccuracyMeters;
+  /// Monotonic revision when parent receives new child coordinates (map/web).
+  final int childLocationRevision;
   final Set<Marker> sosMarkers;
   final Set<Circle> sosCircles;
   final bool trackingEnabled;
@@ -57,11 +66,15 @@ class LiveTrackingPanel extends StatefulWidget {
   final Future<void> Function()? onRefreshChild;
   /// Writes this phone's high-accuracy GPS onto the linked Safewalk device.
   final Future<void> Function()? onPinDeviceToMyGps;
+  /// Clears parent `phone_gps_exact` and waits for firmware GPS.
+  final Future<void> Function()? onUseLiveDeviceGps;
+  final bool childIsParentPinned;
   final Widget? overlayTopTrailing;
   final Widget Function()? webMapFallback;
 
   /// Child fix older than this is shown as last-known / outdated.
-  static const Duration childStaleAfter = Duration(minutes: 2);
+  static Duration get childStaleAfter =>
+      Duration(seconds: AppConfig.liveChildGpsStaleSeconds);
 
   @override
   State<LiveTrackingPanel> createState() => LiveTrackingPanelState();
@@ -85,8 +98,13 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
   StreamSubscription<ParentLocationFix>? _parentSub;
   Timer? _routeDebounce;
   Timer? _geocodeDebounce;
+  /// Keeps LIVE → STALE labels honest without waiting for the next GPS event.
+  Timer? _freshnessTicker;
+  /// Web browsers often stall Geolocator streams — poll as a backup.
+  Timer? _webGpsPoll;
 
   ParentLocationFix? _parentFix;
+  int _parentMarkerRevision = 0;
   ParentGpsPermissionState _permission = ParentGpsPermissionState.unknown;
   ProximityResult _proximityResult = ProximityResult.unavailable;
   DateTime? _lastSyncAt;
@@ -160,6 +178,11 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
       unawaited(_bootstrapParentTracking());
     }
     _schedulePlaceLookup();
+    _freshnessTicker = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (!mounted) return;
+      _recomputeProximity();
+      setState(() {});
+    });
   }
 
   @override
@@ -172,11 +195,21 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
     }
     _recomputeProximity();
     _scheduleRoadRouteRefresh();
-    if (oldWidget.childPosition?.latitude != widget.childPosition?.latitude ||
-        oldWidget.childPosition?.longitude != widget.childPosition?.longitude) {
+    final posChanged = oldWidget.childLocationRevision !=
+            widget.childLocationRevision ||
+        oldWidget.childPosition?.latitude != widget.childPosition?.latitude ||
+        oldWidget.childPosition?.longitude != widget.childPosition?.longitude;
+    if (posChanged) {
+      setState(() {}); // google_maps_flutter_web may ignore marker moves.
       _schedulePlaceLookup();
+      _recomputeProximity();
+      debugPrint(
+        '[LIVE TRACKING] Child pin revision=${widget.childLocationRevision} '
+        'pos=${widget.childPosition?.latitude},'
+        '${widget.childPosition?.longitude} source=${widget.childLocationSource}',
+      );
     }
-    if (_followMode) {
+    if (_followMode && posChanged) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_fitOrFollow());
       });
@@ -185,12 +218,41 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
 
   @override
   void dispose() {
+    _freshnessTicker?.cancel();
+    _webGpsPoll?.cancel();
     _routeDebounce?.cancel();
     _geocodeDebounce?.cancel();
     unawaited(_stopParentTracking());
     unawaited(_parentGps.dispose());
-    _mapController = null;
     super.dispose();
+  }
+
+  bool _parentPositionChanged(ParentLocationFix? prev, ParentLocationFix next) {
+    if (prev == null || !prev.isValid) return true;
+    const eps = 1e-6; // ~0.1 m — web must refresh markers on small moves.
+    return (prev.latitude - next.latitude).abs() > eps ||
+        (prev.longitude - next.longitude).abs() > eps;
+  }
+
+  void _applyParentFix(ParentLocationFix fix) {
+    if (!mounted) return;
+    final moved = _parentPositionChanged(_parentFix, fix);
+    setState(() {
+      _parentFix = fix;
+      _lastSyncAt = DateTime.now();
+      if (moved) _parentMarkerRevision++;
+    });
+    if (moved) {
+      debugPrint(
+        '[LIVE TRACKING] Parent pin rev=$_parentMarkerRevision '
+        'lat=${fix.latitude} lng=${fix.longitude} '
+        '±${fix.accuracyMeters.round()}m',
+      );
+    }
+    _recomputeProximity();
+    _scheduleRoadRouteRefresh();
+    _schedulePlaceLookup();
+    if (_followMode && moved) unawaited(_fitOrFollow());
   }
 
   bool get _childSourceIsDeviceGps {
@@ -198,15 +260,26 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
     return s == 'fresh_gps' ||
         s == 'device_gps' ||
         s == 'gps' ||
-        s == 'last_known' ||
-        s == 'phone_gps_exact';
+        s == 'last_known';
   }
 
   bool get _childSourceIsPhoneGps {
     final s = widget.childLocationSource.trim().toLowerCase();
-    // phone_gps_exact is an intentional device pin from this phone — treat as device GPS.
+    // Parent-pinned phone_gps_exact is not the student's phone stream.
     if (s == 'phone_gps_exact') return false;
     return s.startsWith('phone_gps');
+  }
+
+  bool get _childSourceIsParentPin {
+    return widget.childLocationSource.trim().toLowerCase() == 'phone_gps_exact' ||
+        widget.childIsParentPinned;
+  }
+
+  bool get _childAwaitingDeviceGps {
+    final s = widget.childLocationSource.trim().toLowerCase();
+    return s == 'awaiting_device_gps' ||
+        s == 'no_gps_fix' ||
+        s == 'no gps fix';
   }
 
   bool get _childSourceIsApproximate {
@@ -218,12 +291,22 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
         s == 'cell';
   }
 
+  bool get _deviceAppearsOnline {
+    final status = widget.deviceStatus.toLowerCase().trim();
+    return widget.childOnline ||
+        status == 'active' ||
+        status == 'online' ||
+        status == 'live';
+  }
+
   bool get _childFresh {
     if (!widget.childGpsAvailable || widget.childPosition == null) return false;
-    // Approximate cell-tower fixes are never labeled "LIVE satellite", but they
-    // still count as a usable last-known pin (_childHasLastKnown).
-    if (_childSourceIsApproximate) return false;
-    // Phone GPS requires sharing; ESP32 device GPS does not.
+    // Approximate / parent-pin / sharing-off are never LIVE satellite.
+    if (_childSourceIsApproximate ||
+        _childSourceIsParentPin ||
+        _childAwaitingDeviceGps) {
+      return false;
+    }
     if (_childSourceIsPhoneGps && !widget.childLocationSharingEnabled) {
       return false;
     }
@@ -232,21 +315,42 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
         !widget.childLocationSharingEnabled &&
         widget.childLocationSource.trim().isNotEmpty &&
         widget.childLocationSource != 'none') {
-      // Unknown non-device source with sharing off → not live.
       return false;
     }
     final updated = widget.childLastUpdate;
-    if (updated == null) {
-      // Firmware FRESH_GPS may update coords without lastLocationUpdate.
-      return _childSourceIsDeviceGps &&
-          widget.childLocationSource.toLowerCase() == 'fresh_gps';
-    }
-    return DateTime.now().difference(updated) <=
-        LiveTrackingPanel.childStaleAfter;
+    if (updated == null) return false;
+    final age = DateTime.now().difference(updated);
+    if (age.isNegative) return true;
+    return age <= LiveTrackingPanel.childStaleAfter;
   }
 
   bool get _childHasLastKnown =>
       widget.childPosition != null && widget.childGpsAvailable;
+
+  bool get _childStale => _childHasLastKnown && !_childFresh;
+
+  /// Distinct tracking states for the HUD (LIVE / STALE / OFFLINE / NO GPS / LAST KNOWN).
+  String get _childTrackingStateLabel {
+    if (!_deviceAppearsOnline && !_childHasLastKnown) return 'OFFLINE';
+    if (_childSourceIsParentPin) return 'PINNED (not live)';
+    if (_childAwaitingDeviceGps) {
+      return _deviceAppearsOnline ? 'WAITING GPS' : 'LAST KNOWN';
+    }
+    if (_deviceAppearsOnline && !_childHasLastKnown) return 'NO GPS FIX';
+    if (_childFresh) return 'LIVE';
+    if (!_deviceAppearsOnline && _childHasLastKnown) return 'LAST KNOWN';
+    if (_childStale) return 'STALE';
+    return 'LAST KNOWN';
+  }
+
+  String _ageLabel(DateTime? updated) {
+    if (updated == null) return '—';
+    final age = DateTime.now().difference(updated);
+    final sec = age.isNegative ? 0 : age.inSeconds;
+    if (sec < 60) return '${sec}s ago';
+    if (sec < 3600) return '${(sec / 60).floor()}m ago';
+    return '${(sec / 3600).floor()}h ago';
+  }
 
   bool get _parentFresh => _parentGps.isFresh(_parentFix);
 
@@ -272,26 +376,56 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
     if (_childSourceIsApproximate) {
       return 'Approximate cell location (not GPS)';
     }
+    if (_childSourceIsParentPin || widget.childIsParentPinned) {
+      final where = kIsWeb ? 'web browser' : 'this phone';
+      return 'Parent snapshot ($where) — does not move when you walk';
+    }
+    if (_childAwaitingDeviceGps) {
+      return kIsWeb
+          ? 'Tracker has no satellite lock (USB/laptop indoor). Place it outdoors.'
+          : 'Tracker has no satellite lock. Place it outdoors.';
+    }
     final updated = widget.childLastUpdate;
     if (updated == null) {
-      if (_childFresh) return 'Live device GPS';
       return _childHasLastKnown ? 'Last known (time unknown)' : 'No GPS yet';
     }
     final age = DateTime.now().difference(updated);
-    if (age.inSeconds < 60) return 'Updated ${age.inSeconds}s ago';
+    if (age.isNegative || age.inSeconds < 60) {
+      return 'Updated ${age.isNegative ? 0 : age.inSeconds}s ago';
+    }
     if (age.inMinutes < 60) return 'Updated ${age.inMinutes}m ago';
     return 'Updated ${age.inHours}h ago';
   }
 
   String get _trackingConnectionLabel {
+    if (!widget.trackingEnabled) return 'Tracking paused';
     if (!_parentGps.isTracking && widget.trackingEnabled) {
       return 'Parent GPS inactive';
     }
-    if (!widget.trackingEnabled) return 'Tracking paused';
-    if (_parentFresh && _childFresh) return 'Live';
-    if (_parentFresh && _childHasLastKnown) return 'Child outdated';
+    final childState = _childTrackingStateLabel;
+    if (_parentFresh && childState == 'LIVE') return 'Live';
+    if (_parentFresh &&
+        (childState == 'WAITING GPS' || childState == 'PINNED (not live)')) {
+      return childState;
+    }
+    if (_parentFresh && _childHasLastKnown) return childState;
     if (_childFresh) return 'Waiting for parent GPS';
-    return 'Degraded';
+    if (_childHasLastKnown) return childState;
+    return _deviceAppearsOnline ? 'NO GPS FIX' : 'OFFLINE';
+  }
+
+  String get _distanceHudLabel {
+    if (!_proximityResult.isAvailable) {
+      if (_childHasLastKnown && !_parentFresh) return 'Waiting for parent GPS';
+      if (!_childHasLastKnown) return 'Child location unavailable';
+      return 'Distance unavailable';
+    }
+    final base = _proximityResult.withinGpsUncertainty
+        ? 'Same area · ${_proximityResult.formattedDistance}'
+        : '${_proximityResult.formattedDistance} · ${_proximityResult.label}';
+    final liveTag = _proximityResult.liveComparison ? '' : ' · not live';
+    final roadTag = _routeFollowsRoads ? ' · roads' : '';
+    return '$base$liveTag$roadTag';
   }
 
   Future<void> _prepareMarkerIcons() async {
@@ -385,33 +519,36 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
       _permission = _parentGps.permission;
       _parentSub?.cancel();
       _parentSub = _parentGps.fixes.listen((fix) {
-        if (!mounted) return;
-        setState(() {
-          _parentFix = fix;
-          _lastSyncAt = DateTime.now();
-        });
-        _recomputeProximity();
-        _scheduleRoadRouteRefresh();
-        _schedulePlaceLookup();
-        if (_followMode) unawaited(_fitOrFollow());
+        _applyParentFix(fix);
       });
+      if (kIsWeb) {
+        _webGpsPoll?.cancel();
+        _webGpsPoll = Timer.periodic(const Duration(seconds: 2), (_) {
+          unawaited(_pollParentGpsWeb());
+        });
+        unawaited(_pollParentGpsWeb());
+      }
       if (!started && mounted) {
         setState(() {});
       } else if (_parentGps.latest != null && mounted) {
-        setState(() {
-          _parentFix = _parentGps.latest;
-          _lastSyncAt = DateTime.now();
-        });
-        _recomputeProximity();
-        _scheduleRoadRouteRefresh();
-        _schedulePlaceLookup();
+        _applyParentFix(_parentGps.latest!);
       }
     } finally {
       _starting = false;
     }
   }
 
+  Future<void> _pollParentGpsWeb() async {
+    if (!widget.trackingEnabled || !mounted) return;
+    final fix = await _parentGps.getCurrentFix(
+      timeLimit: const Duration(seconds: 4),
+    );
+    if (fix != null) _applyParentFix(fix);
+  }
+
   Future<void> _stopParentTracking() async {
+    _webGpsPoll?.cancel();
+    _webGpsPoll = null;
     await _parentSub?.cancel();
     _parentSub = null;
     await _parentGps.stop();
@@ -458,20 +595,31 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
   void _recomputeProximity() {
     final parent = _parentFix;
     final child = widget.childPosition;
+    // Independent parent phone GPS + child assigned GPS only.
+    // Never invent / snap coordinates — Haversine on raw decimal degrees.
+    final parentUsable = parent != null && parent.isValid;
+    final childUsable =
+        child != null && widget.childGpsAvailable;
     final result = _proximity.evaluate(
-      parentLat: parent?.latitude,
-      parentLng: parent?.longitude,
-      childLat: child?.latitude,
-      childLng: child?.longitude,
+      parentLat: parentUsable ? parent.latitude : null,
+      parentLng: parentUsable ? parent.longitude : null,
+      childLat: childUsable ? child.latitude : null,
+      childLng: childUsable ? child.longitude : null,
       parentFresh: _parentFresh,
       childFresh: _childFresh,
+      requireFresh: false,
+      parentAccuracyMeters: parentUsable ? parent.accuracyMeters : null,
+      childAccuracyMeters: widget.childAccuracyMeters,
     );
     if (!mounted) {
       _proximityResult = result;
       return;
     }
     if (result.band != _proximityResult.band ||
-        result.formattedDistance != _proximityResult.formattedDistance) {
+        result.formattedDistance != _proximityResult.formattedDistance ||
+        result.label != _proximityResult.label ||
+        result.withinGpsUncertainty !=
+            _proximityResult.withinGpsUncertainty) {
       setState(() => _proximityResult = result);
     } else {
       _proximityResult = result;
@@ -624,9 +772,10 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
     final child = widget.childPosition;
     if (child != null) {
       final live = _childFresh;
+      final childAcc = widget.childAccuracyMeters;
       markers.add(
         Marker(
-          markerId: const MarkerId('live-child'),
+          markerId: MarkerId('live-child-${widget.childLocationRevision}'),
           position: child,
           anchor: const Offset(0.5, 0.92),
           zIndexInt: 2,
@@ -643,9 +792,12 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
             title: live
                 ? widget.childName
                 : '${widget.childName} (outdated)',
-            snippet: live
-                ? widget.childLocationLabel
-                : 'Last known · $_childUpdateLabel',
+            snippet: [
+              widget.childLocationLabel,
+              if (childAcc != null) '±${childAcc.round()} m',
+              widget.childLocationSource,
+              _childUpdateLabel,
+            ].where((s) => s.trim().isNotEmpty).join(' · '),
           ),
         ),
       );
@@ -655,7 +807,7 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
     if (parent != null && parent.isValid) {
       markers.add(
         Marker(
-          markerId: const MarkerId('live-parent'),
+          markerId: MarkerId('live-parent-$_parentMarkerRevision'),
           position: LatLng(parent.latitude, parent.longitude),
           anchor: const Offset(0.5, 0.92),
           zIndexInt: 3,
@@ -664,7 +816,7 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
           infoWindow: InfoWindow(
             title: 'You (Parent)',
             snippet: _parentFresh
-                ? '±${parent.accuracyMeters.round()} m'
+                ? 'Phone GPS · ±${parent.accuracyMeters.round()} m'
                 : 'Parent fix outdated',
           ),
         ),
@@ -672,6 +824,46 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
     }
 
     return markers;
+  }
+
+  Set<Circle> _buildAccuracyCircles() {
+    final circles = <Circle>{...widget.sosCircles};
+    final parent = _parentFix;
+    if (parent != null && parent.isValid && parent.accuracyMeters.isFinite) {
+      final r = parent.accuracyMeters.clamp(8, 250).toDouble();
+      circles.add(
+        Circle(
+          circleId: CircleId('parent-accuracy-$_parentMarkerRevision'),
+          center: LatLng(parent.latitude, parent.longitude),
+          radius: r,
+          fillColor: const Color(0x331D4ED8),
+          strokeColor: const Color(0x881D4ED8),
+          strokeWidth: 1,
+          zIndex: 1,
+        ),
+      );
+    }
+    final child = widget.childPosition;
+    final childAcc = widget.childAccuracyMeters;
+    if (child != null && childAcc != null && childAcc.isFinite && childAcc > 0) {
+      final r = childAcc.clamp(8, 250).toDouble();
+      circles.add(
+        Circle(
+          circleId: CircleId('child-accuracy-${widget.childLocationRevision}'),
+          center: child,
+          radius: r,
+          fillColor: _childFresh
+              ? const Color(0x330B2C1E)
+              : const Color(0x336B7280),
+          strokeColor: _childFresh
+              ? const Color(0x880B2C1E)
+              : const Color(0x886B7280),
+          strokeWidth: 1,
+          zIndex: 1,
+        ),
+      );
+    }
+    return circles;
   }
 
   void _scheduleRoadRouteRefresh() {
@@ -688,6 +880,31 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
       if ((_roadPoints.isNotEmpty || _routeFollowsRoads) && mounted) {
         setState(() {
           _roadPoints = const [];
+          _routeFollowsRoads = false;
+        });
+      }
+      return;
+    }
+
+    // Same-area / stale: keep a short straight connector — road routing
+    // exaggerates separation when GPS uncertainty already overlaps.
+    final straightMeters = ProximityCalculator.haversineMeters(
+      lat1: parent.latitude,
+      lon1: parent.longitude,
+      lat2: child.latitude,
+      lon2: child.longitude,
+    );
+    final combined = _proximity.combinedAccuracyMeters(
+      parentAccuracyMeters: parent.accuracyMeters,
+      childAccuracyMeters: widget.childAccuracyMeters,
+    );
+    if (!_childFresh || !_parentFresh || straightMeters <= combined) {
+      if (mounted) {
+        setState(() {
+          _roadPoints = [
+            LatLng(parent.latitude, parent.longitude),
+            child,
+          ];
           _routeFollowsRoads = false;
         });
       }
@@ -750,7 +967,7 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
   Widget build(BuildContext context) {
     final markers = _buildMarkers();
     final polylines = _buildPolylines();
-    final circles = widget.sosCircles;
+    final circles = _buildAccuracyCircles();
     final maxH = _maxMapHeight(context);
     final mapHeight = _resolvedMapHeight(context);
     final nearFull = mapHeight >= maxH - 24;
@@ -835,10 +1052,7 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
                               const SizedBox(width: 6),
                               Flexible(
                                 child: Text(
-                                  _proximityResult.isAvailable
-                                      ? '${_proximityResult.formattedDistance} · ${_proximityResult.label}'
-                                          '${_routeFollowsRoads ? ' · roads' : ''}'
-                                      : 'Distance unavailable',
+                                  _distanceHudLabel,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
@@ -860,6 +1074,56 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
                     ],
                   ),
                 ),
+                if ((widget.childIsParentPinned || _childSourceIsParentPin) &&
+                    widget.onUseLiveDeviceGps != null)
+                  Positioned(
+                    top: 52,
+                    left: 12,
+                    right: 12,
+                    child: Material(
+                      elevation: 4,
+                      borderRadius: BorderRadius.circular(12),
+                      color: const Color(0xFFFFF7ED),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Aya is on a parent GPS snapshot (outdated for walking). '
+                              'Your ${kIsWeb ? 'blue web' : 'blue'} pin is where you are now; '
+                              'the child pin stays at the old pinned spot until the tracker sends GPS.',
+                              style: const TextStyle(
+                                fontFamily: _bf,
+                                fontSize: 11,
+                                height: 1.35,
+                                color: Color(0xFF9A3412),
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            SizedBox(
+                              width: double.infinity,
+                              child: FilledButton.tonal(
+                                onPressed: () async {
+                                  await widget.onUseLiveDeviceGps!();
+                                  if (_followMode && mounted) {
+                                    unawaited(_fitOrFollow());
+                                  }
+                                },
+                                child: const Text(
+                                  'Use live Safewalk device GPS',
+                                  style: TextStyle(fontFamily: _bf),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
                 Positioned(
                   right: 12,
                   bottom: 100,
@@ -974,16 +1238,14 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    _childFresh
-                                        ? 'LIVE · ${widget.childName.toUpperCase()}'
-                                        : _childHasLastKnown
-                                            ? 'LAST KNOWN · ${widget.childName.toUpperCase()}'
-                                            : 'WAITING FOR CHILD GPS',
+                                    '${_childTrackingStateLabel} · ${widget.childName.toUpperCase()}',
                                     style: TextStyle(
                                       fontFamily: _bf,
                                       color: _childFresh
                                           ? const Color(0xFF86EFAC)
-                                          : const Color(0xFFFCD34D),
+                                          : _deviceAppearsOnline
+                                              ? const Color(0xFFFCD34D)
+                                              : const Color(0xFFFCA5A5),
                                       fontSize: 9,
                                       letterSpacing: 1.6,
                                       fontWeight: FontWeight.w600,
@@ -1087,28 +1349,35 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
             ),
             _kv('Area', childArea),
             _kv('Coordinates', widget.childLocationLabel),
-            _kv('Last update', _childUpdateLabel),
+            _kv('Last update', _ageLabel(widget.childLastUpdate)),
+            _kv('Note', _childUpdateLabel),
+            _kv('Status', _childTrackingStateLabel),
             _kv(
               'GPS',
               _childSourceIsApproximate
                   ? 'Approximate (LBS)'
-                  : _childSourceIsPhoneGps &&
-                          !widget.childLocationSharingEnabled
-                      ? 'Sharing off'
-                      : _childFresh
-                          ? 'Live (${widget.childLocationSource})'
-                          : _childHasLastKnown
-                              ? 'Outdated (${widget.childLocationSource})'
-                              : 'Unavailable',
+                  : _childSourceIsParentPin
+                      ? 'Parent pin (not live)'
+                      : _childAwaitingDeviceGps
+                          ? 'Waiting for Safewalk device GPS'
+                          : _childSourceIsPhoneGps &&
+                                  !widget.childLocationSharingEnabled
+                              ? 'Sharing off'
+                              : _childFresh
+                                  ? 'Live (${widget.childLocationSource})'
+                                  : _childHasLastKnown
+                                      ? 'Last known (${widget.childLocationSource})'
+                                      : _deviceAppearsOnline
+                                          ? 'NO GPS FIX'
+                                          : 'Unavailable',
             ),
             _kv(
               'Device',
-              widget.childOnline ||
-                      widget.deviceStatus.toLowerCase() == 'active' ||
-                      widget.deviceStatus.toLowerCase() == 'online'
+              _deviceAppearsOnline
                   ? 'Online (${widget.deviceStatus})'
                   : 'Offline (${widget.deviceStatus})',
             ),
+            _kv('Source', widget.childLocationSource),
           ]),
           const SizedBox(height: 12),
           _statusGroup('Parent', [
@@ -1116,10 +1385,24 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
             _kv('Area', parentArea),
             _kv('GPS permission', _permissionLabel),
             _kv(
+              'GPS status',
+              _parentFresh
+                  ? 'Live'
+                  : parent == null
+                      ? 'Unavailable'
+                      : 'Stale',
+            ),
+            _kv(
               'Accuracy',
               parent == null
                   ? '—'
                   : '±${parent.accuracyMeters.round()} m',
+            ),
+            _kv(
+              'Last update',
+              parent == null
+                  ? '—'
+                  : '${DateTime.now().difference(parent.receivedAt).inSeconds}s ago',
             ),
           ]),
           const SizedBox(height: 12),
@@ -1127,10 +1410,24 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
             _kv(
               'Distance',
               _proximityResult.isAvailable
-                  ? _proximityResult.formattedDistance
+                  ? (_proximityResult.liveComparison
+                      ? _proximityResult.formattedDistance
+                      : '${_proximityResult.formattedDistance} (last known)')
                   : 'Unavailable',
             ),
             _kv('Proximity', _proximityResult.label),
+            _kv(
+              'GPS uncertainty',
+              _proximityResult.combinedAccuracyMeters == null
+                  ? '—'
+                  : '±${_proximityResult.combinedAccuracyMeters!.round()} m combined',
+            ),
+            _kv(
+              'Child accuracy',
+              widget.childAccuracyMeters == null
+                  ? '—'
+                  : '±${widget.childAccuracyMeters!.round()} m',
+            ),
             _kv(
               'Last sync',
               _lastSyncAt == null
@@ -1156,30 +1453,48 @@ class LiveTrackingPanelState extends State<LiveTrackingPanel> {
               ),
             ),
           ],
-          if (widget.onPinDeviceToMyGps != null) ...[
+          if (widget.onUseLiveDeviceGps != null &&
+              (widget.childIsParentPinned || _childSourceIsParentPin)) ...[
             const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
                 style: FilledButton.styleFrom(
-                  backgroundColor: AppColors.green,
+                  backgroundColor: const Color(0xFF0B2C1E),
                   foregroundColor: AppColors.goldLt,
                 ),
+                onPressed: () async {
+                  await widget.onUseLiveDeviceGps!();
+                  if (_followMode) unawaited(_fitOrFollow());
+                },
+                icon: const Icon(Icons.satellite_alt_rounded, size: 18),
+                label: const Text(
+                  'Use live Safewalk device GPS',
+                  style: TextStyle(fontFamily: _bf, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ),
+          ],
+          if (widget.onPinDeviceToMyGps != null) ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
                 onPressed: () async {
                   await widget.onPinDeviceToMyGps!();
                   if (_followMode) unawaited(_fitOrFollow());
                 },
                 icon: const Icon(Icons.gps_fixed_rounded, size: 18),
                 label: const Text(
-                  'Set device to my exact GPS',
-                  style: TextStyle(fontFamily: _bf, fontWeight: FontWeight.w700),
+                  'Pin device to my GPS (snapshot)',
+                  style: TextStyle(fontFamily: _bf, fontWeight: FontWeight.w600),
                 ),
               ),
             ),
             const SizedBox(height: 6),
             Text(
-              'Uses this phone’s high-accuracy GPS and writes it to the '
-              'Safewalk device (and open SOS) so the pin matches where you are now.',
+              'One-time snapshot for SOS when the tracker has no fix. '
+              'It does not follow you while walking — use live device GPS above.',
               style: TextStyle(
                 fontFamily: _bf,
                 fontSize: 11,

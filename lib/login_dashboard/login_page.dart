@@ -194,180 +194,605 @@ class _LoginPageState extends State<LoginPage> with TickerProviderStateMixin {
     super.dispose();
   }
 
+  Widget _loginCard({required bool isCompact, required bool isPhone}) {
+    return _LoginCard(
+      slideAnim: _cardSlide,
+      fadeAnim: _cardFade,
+      emailCtrl: _emailCtrl,
+      passCtrl: _passCtrl,
+      rememberMe: _rememberMe,
+      obscurePass: _obscurePass,
+      isLoading: _isLoading,
+      isCompact: isCompact,
+      isPhone: isPhone,
+      onRemember: (v) {
+        setState(() => _rememberMe = v ?? false);
+      },
+      onTogglePass: () {
+        setState(() => _obscurePass = !_obscurePass);
+      },
+      onLogin: _handleLogin,
+      onRegister: () {
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const RegisterPage()),
+        );
+      },
+      onForgotPassword: () {
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const ForgotPasswordPage()),
+        );
+      },
+    );
+  }
+
+  void _openRegister() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const RegisterPage()),
+    );
+  }
+
+  void _openForgotPassword() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const ForgotPasswordPage()),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final size = MediaQuery.of(context).size;
+    final media = MediaQuery.of(context);
+    final size = media.size;
+    final viewInsets = media.viewInsets.bottom;
+    final isPhone = size.width < 700;
     final isCompactLayout = size.width < 980;
 
     return AnimatedBuilder(
       animation: themeController,
       builder: (context, _) {
         AppColors.syncFromController(themeController);
+
+        // Mobile: reference Sign In layout (wave + form), SafeWalk colors/fonts.
+        if (isPhone) {
+          return Scaffold(
+            backgroundColor: AppColors.white,
+            resizeToAvoidBottomInset: true,
+            body: _MobileSignInShell(
+              emailCtrl: _emailCtrl,
+              passCtrl: _passCtrl,
+              rememberMe: _rememberMe,
+              obscurePass: _obscurePass,
+              isLoading: _isLoading,
+              viewInsets: viewInsets,
+              fadeAnim: _cardFade,
+              slideAnim: _cardSlide,
+              onRemember: (v) => setState(() => _rememberMe = v ?? false),
+              onTogglePass: () => setState(() => _obscurePass = !_obscurePass),
+              onLogin: _handleLogin,
+              onRegister: _openRegister,
+              onForgotPassword: _openForgotPassword,
+            ),
+          );
+        }
+
         return Scaffold(
-      backgroundColor: AppColors.offWhite,
-      body: Stack(
-        children: [
-          Container(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: Alignment(-0.45, -0.75),
-                radius: 1.7,
-                colors: [Color(0xFFEDF7F1), AppColors.offWhite],
-              ),
-            ),
-          ),
-
-          Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            child: Container(
-              height: 4,
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [AppColors.green, AppColors.bright, AppColors.gold],
-                ),
-              ),
-            ),
-          ),
-          Positioned(
-            top: 8,
-            right: 8,
-            child: SafeArea(
-              child: ThemeToggleButton(controller: themeController),
-            ),
-          ),
-
-          RepaintBoundary(
-            child: CustomPaint(
-              size: size,
-              isComplex: false,
-              willChange: true,
-              painter: _ParticlePainter(
-                particles: _particles,
-                repaint: _particleAnim,
-              ),
-            ),
-          ),
-
-          const _CornerDecorations(),
-
-          SafeArea(
-            child: Center(
-              child: SingleChildScrollView(
-                padding: EdgeInsets.symmetric(
-                  horizontal: isCompactLayout ? 14 : 24,
-                  vertical: isCompactLayout ? 20 : 32,
-                ),
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxWidth: isCompactLayout ? 640 : 1140,
+          backgroundColor: AppColors.offWhite,
+          resizeToAvoidBottomInset: true,
+          body: Stack(
+            children: [
+              Container(
+                decoration: BoxDecoration(
+                  gradient: RadialGradient(
+                    center: Alignment(-0.45, -0.75),
+                    radius: 1.7,
+                    colors: [Color(0xFFEDF7F1), AppColors.offWhite],
                   ),
-                  child: isCompactLayout
-                      ? Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            FadeTransition(
-                              opacity: _brandFade,
-                              child: SlideTransition(
-                                position: _brandSlide,
-                                child: _BrandPanel(isCompact: true),
+                ),
+              ),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: Container(
+                  height: 4,
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        AppColors.green,
+                        AppColors.bright,
+                        AppColors.gold,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                top: 8,
+                right: 8,
+                child: SafeArea(
+                  child: ThemeToggleButton(controller: themeController),
+                ),
+              ),
+              RepaintBoundary(
+                child: CustomPaint(
+                  size: size,
+                  isComplex: false,
+                  willChange: true,
+                  painter: _ParticlePainter(
+                    particles: _particles,
+                    repaint: _particleAnim,
+                  ),
+                ),
+              ),
+              const _CornerDecorations(compact: false),
+              SafeArea(
+                child: Center(
+                  child: SingleChildScrollView(
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.onDrag,
+                    padding: EdgeInsets.fromLTRB(
+                      isCompactLayout ? 14 : 24,
+                      isCompactLayout ? 20 : 32,
+                      isCompactLayout ? 14 : 24,
+                      (isCompactLayout ? 20 : 32) + viewInsets,
+                    ),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: isCompactLayout ? 640 : 1140,
+                      ),
+                      child: isCompactLayout
+                          ? Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                FadeTransition(
+                                  opacity: _brandFade,
+                                  child: SlideTransition(
+                                    position: _brandSlide,
+                                    child: _BrandPanel(isCompact: true),
+                                  ),
+                                ),
+                                const SizedBox(height: 18),
+                                _loginCard(isCompact: true, isPhone: false),
+                              ],
+                            )
+                          : Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                Expanded(
+                                  child: FadeTransition(
+                                    opacity: _brandFade,
+                                    child: SlideTransition(
+                                      position: _brandSlide,
+                                      child: _BrandPanel(),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 34),
+                                _VerticalSeparator(),
+                                const SizedBox(width: 34),
+                                _loginCard(isCompact: false, isPhone: false),
+                              ],
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+// ─────────────────────────────────────────────
+//  Mobile Sign In (reference layout × SafeWalk brand)
+// ─────────────────────────────────────────────
+class _MobileSignInShell extends StatelessWidget {
+  final TextEditingController emailCtrl;
+  final TextEditingController passCtrl;
+  final bool rememberMe;
+  final bool obscurePass;
+  final bool isLoading;
+  final double viewInsets;
+  final Animation<double> fadeAnim;
+  final Animation<Offset> slideAnim;
+  final ValueChanged<bool?> onRemember;
+  final VoidCallback onTogglePass;
+  final VoidCallback onLogin;
+  final VoidCallback onRegister;
+  final VoidCallback onForgotPassword;
+
+  const _MobileSignInShell({
+    required this.emailCtrl,
+    required this.passCtrl,
+    required this.rememberMe,
+    required this.obscurePass,
+    required this.isLoading,
+    required this.viewInsets,
+    required this.fadeAnim,
+    required this.slideAnim,
+    required this.onRemember,
+    required this.onTogglePass,
+    required this.onLogin,
+    required this.onRegister,
+    required this.onForgotPassword,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: fadeAnim,
+      child: SlideTransition(
+        position: slideAnim,
+        child: Column(
+          children: [
+            // Green crest with wave into white form (matches reference).
+            ClipPath(
+              clipper: _SignInWaveClipper(),
+              child: Container(
+                width: double.infinity,
+                color: AppColors.green,
+                padding: EdgeInsets.only(
+                  top: MediaQuery.of(context).padding.top + 12,
+                  left: 22,
+                  right: 22,
+                  bottom: 56,
+                ),
+                child: Column(
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 42,
+                          height: 42,
+                          decoration: BoxDecoration(
+                            color: AppColors.greenMid,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: AppColors.gold,
+                              width: 1.2,
+                            ),
+                          ),
+                          alignment: Alignment.center,
+                          child: Text(
+                            'SW',
+                            style: TextStyle(
+                              fontFamily: 'CormorantGaramond',
+                              fontSize: 16,
+                              fontWeight: FontWeight.w400,
+                              color: AppColors.gold,
+                            ),
+                          ),
+                        ),
+                        const Spacer(),
+                        ThemeToggleButton(controller: themeController),
+                      ],
+                    ),
+                    const SizedBox(height: 28),
+                    Text(
+                      'Sign In',
+                      style: TextStyle(
+                        fontFamily: 'CormorantGaramond',
+                        fontSize: 48,
+                        fontWeight: FontWeight.w600,
+                        height: 1,
+                        color: AppColors.white,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'To our Safewalk',
+                      style: TextStyle(
+                        fontFamily: 'JosefinSans',
+                        fontSize: 11,
+                        letterSpacing: 1.4,
+                        color: AppColors.goldLt,
+                        fontWeight: FontWeight.w400,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Expanded(
+              child: ColoredBox(
+                color: AppColors.white,
+                child: SingleChildScrollView(
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  padding: EdgeInsets.fromLTRB(24, 8, 24, 28 + viewInsets),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _MobileSignInField(
+                        label: 'Email',
+                        hint: 'Enter your email',
+                        controller: emailCtrl,
+                        keyboardType: TextInputType.emailAddress,
+                        textInputAction: TextInputAction.next,
+                      ),
+                      const SizedBox(height: 18),
+                      _MobileSignInField(
+                        label: 'Password',
+                        hint: '••••••••••••',
+                        controller: passCtrl,
+                        obscure: obscurePass,
+                        textInputAction: TextInputAction.done,
+                        onSubmitted: (_) => onLogin(),
+                        suffixIcon: IconButton(
+                          onPressed: onTogglePass,
+                          icon: Icon(
+                            obscurePass
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
+                            color: AppColors.green.withOpacity(0.45),
+                            size: 20,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: Checkbox(
+                              value: rememberMe,
+                              onChanged: onRemember,
+                              activeColor: AppColors.green,
+                              checkColor: AppColors.goldLt,
+                              side: BorderSide(
+                                color: AppColors.green.withOpacity(0.35),
                               ),
                             ),
-                            const SizedBox(height: 18),
-                            _LoginCard(
-                              slideAnim: _cardSlide,
-                              fadeAnim: _cardFade,
-                              emailCtrl: _emailCtrl,
-                              passCtrl: _passCtrl,
-                              rememberMe: _rememberMe,
-                              obscurePass: _obscurePass,
-                              isLoading: _isLoading,
-                              isCompact: true,
-                              onRemember: (v) {
-                                setState(() => _rememberMe = v ?? false);
-                              },
-                              onTogglePass: () {
-                                setState(() => _obscurePass = !_obscurePass);
-                              },
-                              onLogin: _handleLogin,
-                              onRegister: () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) => const RegisterPage(),
-                                  ),
-                                );
-                              },
-                              onForgotPassword: () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) => const ForgotPasswordPage(),
-                                  ),
-                                );
-                              },
+                          ),
+                          const SizedBox(width: 10),
+                          Text(
+                            'Remember me',
+                            style: TextStyle(
+                              fontFamily: 'JosefinSans',
+                              fontSize: 12,
+                              color: AppColors.green.withOpacity(0.75),
                             ),
-                          ],
-                        )
-                      : Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
+                          ),
+                          const Spacer(),
+                          GestureDetector(
+                            onTap: onForgotPassword,
+                            child: Text(
+                              'Forgot password?',
+                              style: TextStyle(
+                                fontFamily: 'JosefinSans',
+                                fontSize: 12,
+                                color: AppColors.green,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 28),
+                      _MobileSignInButton(isLoading: isLoading, onTap: onLogin),
+                      const SizedBox(height: 28),
+                      Center(
+                        child: Wrap(
+                          alignment: WrapAlignment.center,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            Expanded(
-                              child: FadeTransition(
-                                opacity: _brandFade,
-                                child: SlideTransition(
-                                  position: _brandSlide,
-                                  child: _BrandPanel(),
+                            Text(
+                              'New here?  ',
+                              style: TextStyle(
+                                fontFamily: 'JosefinSans',
+                                fontSize: 13,
+                                color: AppColors.green.withOpacity(0.55),
+                              ),
+                            ),
+                            GestureDetector(
+                              onTap: onRegister,
+                              child: Text(
+                                'Create an account',
+                                style: TextStyle(
+                                  fontFamily: 'JosefinSans',
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.goldDark,
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 34),
-                            _VerticalSeparator(),
-                            const SizedBox(width: 34),
-                            _LoginCard(
-                              slideAnim: _cardSlide,
-                              fadeAnim: _cardFade,
-                              emailCtrl: _emailCtrl,
-                              passCtrl: _passCtrl,
-                              rememberMe: _rememberMe,
-                              obscurePass: _obscurePass,
-                              isLoading: _isLoading,
-                              isCompact: false,
-                              onRemember: (v) {
-                                setState(() => _rememberMe = v ?? false);
-                              },
-                              onTogglePass: () {
-                                setState(() => _obscurePass = !_obscurePass);
-                              },
-                              onLogin: _handleLogin,
-                              onRegister: () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) => const RegisterPage(),
-                                  ),
-                                );
-                              },
-                              onForgotPassword: () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) => const ForgotPasswordPage(),
-                                  ),
-                                );
-                              },
-                            ),
                           ],
                         ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
-      },
+  }
+}
+
+class _SignInWaveClipper extends CustomClipper<Path> {
+  @override
+  Path getClip(Size size) {
+    final path = Path()
+      ..lineTo(0, size.height - 36)
+      ..cubicTo(
+        size.width * 0.22,
+        size.height - 8,
+        size.width * 0.42,
+        size.height - 58,
+        size.width * 0.62,
+        size.height - 28,
+      )
+      ..cubicTo(
+        size.width * 0.78,
+        size.height - 6,
+        size.width * 0.90,
+        size.height - 34,
+        size.width,
+        size.height - 22,
+      )
+      ..lineTo(size.width, 0)
+      ..close();
+    return path;
+  }
+
+  @override
+  bool shouldReclip(covariant CustomClipper<Path> oldClipper) => false;
+}
+
+class _MobileSignInField extends StatelessWidget {
+  final String label;
+  final String hint;
+  final TextEditingController controller;
+  final TextInputType keyboardType;
+  final TextInputAction textInputAction;
+  final bool obscure;
+  final Widget? suffixIcon;
+  final ValueChanged<String>? onSubmitted;
+
+  const _MobileSignInField({
+    required this.label,
+    required this.hint,
+    required this.controller,
+    this.keyboardType = TextInputType.text,
+    this.textInputAction = TextInputAction.next,
+    this.obscure = false,
+    this.suffixIcon,
+    this.onSubmitted,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            fontFamily: 'JosefinSans',
+            fontSize: 12,
+            color: AppColors.green.withOpacity(0.78),
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Container(
+          decoration: BoxDecoration(
+            color: AppColors.white,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: AppColors.border),
+          ),
+          child: TextField(
+            controller: controller,
+            keyboardType: keyboardType,
+            textInputAction: textInputAction,
+            obscureText: obscure,
+            onSubmitted: onSubmitted,
+            style: TextStyle(
+              fontFamily: 'JosefinSans',
+              fontSize: 15,
+              color: AppColors.green,
+              fontWeight: FontWeight.w400,
+            ),
+            cursorColor: AppColors.goldDark,
+            decoration: InputDecoration(
+              hintText: hint,
+              hintStyle: TextStyle(
+                fontFamily: 'JosefinSans',
+                fontSize: 14,
+                color: AppColors.green.withOpacity(0.35),
+              ),
+              suffixIcon: suffixIcon,
+              border: InputBorder.none,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 16,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _MobileSignInButton extends StatelessWidget {
+  final bool isLoading;
+  final VoidCallback onTap;
+
+  const _MobileSignInButton({required this.isLoading, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: isLoading ? null : onTap,
+        borderRadius: BorderRadius.circular(18),
+        child: Ink(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 18),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            gradient: const LinearGradient(
+              colors: [AppColors.gold, AppColors.bright, AppColors.greenMid],
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: AppColors.green.withOpacity(0.18),
+                blurRadius: 18,
+                offset: const Offset(0, 8),
+              ),
+            ],
+          ),
+          child: isLoading
+              ? Center(
+                  child: SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: AppColors.white,
+                    ),
+                  ),
+                )
+              : Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        color: AppColors.white.withOpacity(0.2),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Icon(
+                        Icons.login_rounded,
+                        size: 16,
+                        color: AppColors.white,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Text(
+                      'Sign In',
+                      style: TextStyle(
+                        fontFamily: 'JosefinSans',
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.6,
+                        color: AppColors.white,
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+      ),
     );
   }
 }
@@ -377,11 +802,105 @@ class _LoginPageState extends State<LoginPage> with TickerProviderStateMixin {
 // ─────────────────────────────────────────────
 class _BrandPanel extends StatelessWidget {
   final bool isCompact;
+  final bool isPhone;
 
-  _BrandPanel({this.isCompact = false});
+  _BrandPanel({this.isCompact = false, this.isPhone = false});
+
+  Widget _logoMark({required double size, required double fontSize}) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: AppColors.green,
+        border: Border.all(color: AppColors.gold, width: 1.4),
+        boxShadow: [
+          BoxShadow(
+            color: AppColors.green.withOpacity(0.18),
+            blurRadius: 22,
+            spreadRadius: 2,
+          ),
+        ],
+      ),
+      child: Center(
+        child: Text(
+          'SW',
+          style: TextStyle(
+            fontFamily: 'CormorantGaramond',
+            fontSize: fontSize,
+            fontWeight: FontWeight.w300,
+            color: AppColors.gold,
+          ),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
+    // Phone: same brand language in a compact horizontal header so the form fits.
+    if (isPhone) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
+        decoration: BoxDecoration(
+          color: AppColors.white.withOpacity(0.88),
+          border: Border.all(color: AppColors.border),
+          boxShadow: [
+            BoxShadow(
+              color: AppColors.shadow,
+              blurRadius: 24,
+              offset: Offset(0, 10),
+            ),
+          ],
+        ),
+        child: Row(
+          children: [
+            _logoMark(size: 54, fontSize: 18),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text.rich(
+                    TextSpan(
+                      style: TextStyle(
+                        fontFamily: 'CormorantGaramond',
+                        fontSize: 28,
+                        fontWeight: FontWeight.w300,
+                        height: 1.05,
+                        color: AppColors.green,
+                      ),
+                      children: const [
+                        TextSpan(text: 'Safe'),
+                        TextSpan(
+                          text: 'Walk',
+                          style: TextStyle(
+                            fontStyle: FontStyle.italic,
+                            color: AppColors.goldDark,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'SECURE ACCESS PORTAL',
+                    style: TextStyle(
+                      fontSize: 8,
+                      letterSpacing: 2.4,
+                      color: AppColors.green.withOpacity(0.8),
+                      fontWeight: FontWeight.w400,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Container(
       constraints: BoxConstraints(maxWidth: isCompact ? 640 : 420),
       padding: EdgeInsets.all(isCompact ? 24 : 34),
@@ -399,33 +918,7 @@ class _BrandPanel extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            width: isCompact ? 62 : 76,
-            height: isCompact ? 62 : 76,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: AppColors.green,
-              border: Border.all(color: AppColors.gold, width: 1.4),
-              boxShadow: [
-                BoxShadow(
-                  color: AppColors.green.withOpacity(0.18),
-                  blurRadius: 22,
-                  spreadRadius: 2,
-                ),
-              ],
-            ),
-            child: Center(
-              child: Text(
-                'SW',
-                style: TextStyle(
-                  fontFamily: 'CormorantGaramond',
-                  fontSize: isCompact ? 20 : 24,
-                  fontWeight: FontWeight.w300,
-                  color: AppColors.gold,
-                ),
-              ),
-            ),
-          ),
+          _logoMark(size: isCompact ? 62 : 76, fontSize: isCompact ? 20 : 24),
           SizedBox(height: isCompact ? 18 : 24),
           RichText(
             text: TextSpan(
@@ -517,6 +1010,7 @@ class _LoginCard extends StatelessWidget {
   final bool obscurePass;
   final bool isLoading;
   final bool isCompact;
+  final bool isPhone;
   final ValueChanged<bool?> onRemember;
   final VoidCallback onTogglePass;
   final VoidCallback onLogin;
@@ -532,6 +1026,7 @@ class _LoginCard extends StatelessWidget {
     required this.obscurePass,
     required this.isLoading,
     required this.isCompact,
+    this.isPhone = false,
     required this.onRemember,
     required this.onTogglePass,
     required this.onLogin,
@@ -541,6 +1036,7 @@ class _LoginCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final cardPad = isPhone ? 22.0 : (isCompact ? 26.0 : 52.0);
     return FadeTransition(
       opacity: fadeAnim,
       child: SlideTransition(
@@ -580,7 +1076,7 @@ class _LoginCard extends StatelessWidget {
                 ),
               ),
               Padding(
-                padding: EdgeInsets.all(isCompact ? 26 : 52),
+                padding: EdgeInsets.all(cardPad),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -588,7 +1084,7 @@ class _LoginCard extends StatelessWidget {
                       'SECURE ACCESS',
                       style: TextStyle(
                         fontSize: 9,
-                        letterSpacing: isCompact ? 3.2 : 5,
+                        letterSpacing: isPhone ? 2.8 : (isCompact ? 3.2 : 5),
                         color: AppColors.gold.withOpacity(0.9),
                         fontWeight: FontWeight.w300,
                       ),
@@ -598,7 +1094,7 @@ class _LoginCard extends StatelessWidget {
                       TextSpan(
                         style: TextStyle(
                           fontFamily: 'CormorantGaramond',
-                          fontSize: isCompact ? 30 : 34,
+                          fontSize: isPhone ? 28 : (isCompact ? 30 : 34),
                           fontWeight: FontWeight.w300,
                           height: 1.1,
                           color: AppColors.green,
@@ -615,19 +1111,22 @@ class _LoginCard extends StatelessWidget {
                         ],
                       ),
                     ),
-                    SizedBox(height: isCompact ? 24 : 36),
+                    SizedBox(height: isPhone ? 20 : (isCompact ? 24 : 36)),
                     _LuxuryField(
                       label: 'EMAIL',
                       hint: 'Enter your email',
                       controller: emailCtrl,
-                      keyboardType: TextInputType.text,
+                      keyboardType: TextInputType.emailAddress,
+                      textInputAction: TextInputAction.next,
                     ),
-                    SizedBox(height: isCompact ? 18 : 28),
+                    SizedBox(height: isPhone ? 16 : (isCompact ? 18 : 28)),
                     _LuxuryField(
                       label: 'PASSWORD',
                       hint: '••••••••••••',
                       controller: passCtrl,
                       obscure: obscurePass,
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) => onLogin(),
                       suffixIcon: IconButton(
                         icon: Icon(
                           obscurePass
@@ -639,7 +1138,7 @@ class _LoginCard extends StatelessWidget {
                         onPressed: onTogglePass,
                       ),
                     ),
-                    SizedBox(height: isCompact ? 16 : 28),
+                    SizedBox(height: isPhone ? 14 : (isCompact ? 16 : 28)),
                     if (isCompact) ...[
                       Row(
                         children: [
@@ -780,6 +1279,8 @@ class _LuxuryField extends StatefulWidget {
   final String hint;
   final TextEditingController controller;
   final TextInputType keyboardType;
+  final TextInputAction textInputAction;
+  final ValueChanged<String>? onSubmitted;
   final bool obscure;
   final Widget? suffixIcon;
 
@@ -788,6 +1289,8 @@ class _LuxuryField extends StatefulWidget {
     required this.hint,
     required this.controller,
     this.keyboardType = TextInputType.text,
+    this.textInputAction = TextInputAction.next,
+    this.onSubmitted,
     this.obscure = false,
     this.suffixIcon,
   });
@@ -857,6 +1360,8 @@ class _LuxuryFieldState extends State<_LuxuryField>
                 child: TextField(
                   controller: widget.controller,
                   keyboardType: widget.keyboardType,
+                  textInputAction: widget.textInputAction,
+                  onSubmitted: widget.onSubmitted,
                   obscureText: widget.obscure,
                   style: TextStyle(
                     fontSize: 14,
@@ -985,20 +1490,39 @@ class _ParticlePainter extends CustomPainter {
 //  Corner decorations
 // ─────────────────────────────────────────────
 class _CornerDecorations extends StatelessWidget {
-  const _CornerDecorations();
+  final bool compact;
+
+  const _CornerDecorations({this.compact = false});
 
   @override
   Widget build(BuildContext context) {
+    final inset = compact ? 12.0 : 20.0;
     return IgnorePointer(
       child: Stack(
-        children: const [
-          Positioned(top: 20, left: 20, child: _CornerPiece()),
-          Positioned(top: 20, right: 20, child: _CornerPiece(isRight: true)),
-          Positioned(bottom: 20, left: 20, child: _CornerPiece(isBottom: true)),
+        children: [
           Positioned(
-            bottom: 20,
-            right: 20,
-            child: _CornerPiece(isRight: true, isBottom: true),
+            top: inset,
+            left: inset,
+            child: _CornerPiece(size: compact ? 28 : 42),
+          ),
+          Positioned(
+            top: inset,
+            right: inset,
+            child: _CornerPiece(isRight: true, size: compact ? 28 : 42),
+          ),
+          Positioned(
+            bottom: inset,
+            left: inset,
+            child: _CornerPiece(isBottom: true, size: compact ? 28 : 42),
+          ),
+          Positioned(
+            bottom: inset,
+            right: inset,
+            child: _CornerPiece(
+              isRight: true,
+              isBottom: true,
+              size: compact ? 28 : 42,
+            ),
           ),
         ],
       ),
@@ -1009,8 +1533,13 @@ class _CornerDecorations extends StatelessWidget {
 class _CornerPiece extends StatelessWidget {
   final bool isRight;
   final bool isBottom;
+  final double size;
 
-  const _CornerPiece({this.isRight = false, this.isBottom = false});
+  const _CornerPiece({
+    this.isRight = false,
+    this.isBottom = false,
+    this.size = 42,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -1026,8 +1555,8 @@ class _CornerPiece extends StatelessWidget {
             : 0,
       ),
       child: SizedBox(
-        width: 42,
-        height: 42,
+        width: size,
+        height: size,
         child: CustomPaint(painter: _CornerPainter()),
       ),
     );

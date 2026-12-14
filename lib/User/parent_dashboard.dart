@@ -14,6 +14,7 @@ import '../main.dart' show themeController;
 import '../models/guardian_contact.dart';
 import '../services/parent_device_service.dart';
 import '../services/relationship_service.dart';
+import '../utils/proximity_calculator.dart';
 import '../theme/app_theme.dart';
 import 'live_tracking_panel.dart';
 import 'location_history_page.dart';
@@ -67,12 +68,18 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   String _deviceLocation = 'Unknown';
   String _childLocationAgeLabel = '';
   String _deviceStatus = 'offline';
+  DateTime? _deviceLastSeen;
   LatLng? _childDeviceCoordinates;
   DateTime? _childLastLocationUpdate;
+  double? _childAccuracyMeters;
   bool _childLocationSharingEnabled = true;
   bool _childGpsAvailable = false;
   bool _liveTrackingEnabled = true;
   String _childLocationSource = 'none';
+  /// Bumps when child lat/lng changes so the map marker is rebuilt (web).
+  int _childLocationRevision = 0;
+  /// Auto-clear frozen parent pin once per device so Child status can go live.
+  String _autoClearedParentPinDeviceId = '';
   BitmapDescriptor? _sosMarkerIcon;
   BitmapDescriptor? _ackMarkerIcon;
   BitmapDescriptor? _unresolvedMarkerIcon;
@@ -167,16 +174,35 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     return LatLng(lat, lng);
   }
 
+  /// Firestore doc id the ESP32 firmware PATCHes (`devices/{DEVICE_ID}`).
+  String _firestoreDeviceListenDocId({
+    required String logicalDeviceId,
+    String? discoveredDocId,
+    Map<String, dynamic>? deviceData,
+  }) {
+    final logical = (deviceData?['deviceId'] ?? logicalDeviceId)
+        .toString()
+        .trim();
+    if (logical.startsWith('safewalk_device_')) return logical;
+    if (discoveredDocId != null && discoveredDocId.trim().isNotEmpty) {
+      return discoveredDocId.trim();
+    }
+    return logical;
+  }
+
+  bool _coordsEqual(LatLng? a, LatLng? b) {
+    if (a == null && b == null) return true;
+    if (a == null || b == null) return false;
+  // ~0.1 m — map must refresh when Firestore/firmware moves a few meters.
+  const eps = 1e-6;
+    return (a.latitude - b.latitude).abs() < eps &&
+        (a.longitude - b.longitude).abs() < eps;
+  }
+
   LatLng? _extractDeviceCoordinates(Map<String, dynamic> data) {
     final candidates = <LatLng>[];
 
-    // Prefer numeric fields first — string labels like "Location removed" are junk.
-    final direct = _coordinatesFromValues(
-      data['latitude'] ?? data['lat'],
-      data['longitude'] ?? data['lng'] ?? data['lon'],
-    );
-    if (direct != null) candidates.add(direct);
-
+    // GeoPoint from firmware REST PATCH is authoritative when present.
     final coordinates = data['coordinates'];
     if (coordinates is GeoPoint) {
       if (_isValidLatLng(coordinates.latitude, coordinates.longitude)) {
@@ -189,6 +215,12 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       );
       if (nested != null) candidates.add(nested);
     }
+
+    final direct = _coordinatesFromValues(
+      data['latitude'] ?? data['lat'],
+      data['longitude'] ?? data['lng'] ?? data['lon'],
+    );
+    if (direct != null) candidates.add(direct);
 
     final location = data['location'] ?? data['currentLocation'];
     if (location is GeoPoint) {
@@ -207,6 +239,24 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     }
 
     if (candidates.isEmpty) return null;
+
+    // When numeric lat/lng disagree with coordinates, trust the geopoint
+    // (ESP32 writes both in one PATCH; stale duplicated fields break the pin).
+      LatLng? geo;
+    if (coordinates is GeoPoint &&
+        _isValidLatLng(coordinates.latitude, coordinates.longitude)) {
+      geo = LatLng(coordinates.latitude, coordinates.longitude);
+    }
+    if (geo != null && direct != null && !_isDefaultManila(geo) && !_isDefaultManila(direct)) {
+      final d = ProximityCalculator.haversineMeters(
+        lat1: geo.latitude,
+        lon1: geo.longitude,
+        lat2: direct.latitude,
+        lon2: direct.longitude,
+      );
+      if (d > 25) return geo;
+    }
+
     for (final c in candidates) {
       if (!_isDefaultManila(c)) return c;
     }
@@ -614,6 +664,8 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         _deviceLocation = '$label · PHONE GPS';
         _childLocationSource = 'phone_gps_exact';
         _childLastLocationUpdate = DateTime.now();
+        _childLocationRevision++;
+        _childAccuracyMeters = pin.accuracyMeters;
         _deviceStatus = 'active';
         _latestDeviceDocData = {
           ..._latestDeviceDocData,
@@ -622,6 +674,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           'longitude': point.longitude,
           'coordinates': GeoPoint(point.latitude, point.longitude),
           'locationSource': 'phone_gps_exact',
+          'accuracyMeters': pin.accuracyMeters,
           'locationCleared': false,
         };
       });
@@ -646,32 +699,64 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     }
   }
 
+  /// Auto-pin disabled: parent GPS must never become the child's live pin.
+  /// Keep method so call sites compile if reintroduced; manual pin still works.
   void _maybeAutoPinLbsWithPhoneGps(Map<String, dynamic>? deviceData) {
-    if (deviceData == null || deviceData.isEmpty) return;
-    final deviceId =
-        (deviceData['deviceId'] ?? _deviceId).toString().trim();
+    return;
+  }
+
+  /// Clears `phone_gps_exact` so the map follows the Safewalk device again.
+  Future<void> _useLiveSafewalkDeviceGps({bool quiet = false}) async {
+    final deviceId = _deviceId.trim();
     if (deviceId.isEmpty ||
         deviceId == 'Not linked' ||
-        _autoPinnedLbsDeviceIds.contains(deviceId)) {
+        deviceId.startsWith('Student Device')) {
+      if (!quiet) {
+        _showActionSnack('No Safewalk device selected.', isError: true);
+      }
       return;
     }
-    final src = _normalizeLocationSource(
-      deviceData['locationSource'] ?? deviceData['gpsSource'],
-    );
-    final cleared = deviceData['locationCleared'] == true;
-    final needsPin = cleared ||
-        _isApproximateLbsSource(src) ||
-        src == 'none' ||
-        src.isEmpty;
-    if (!needsPin) return;
-    // Only auto-replace when there is no fresh satellite fix already.
-    if (_isSatelliteGpsSource(src) && src.startsWith('phone_gps')) return;
-    if (_isSatelliteGpsSource(src) &&
-        (src == 'fresh_gps' || src == 'device_gps' || src == 'gps')) {
+    final parentUid = _parentUid.trim().isNotEmpty
+        ? _parentUid.trim()
+        : (FirebaseAuth.instance.currentUser?.uid ?? '');
+    if (parentUid.isEmpty) {
+      if (!quiet) {
+        _showActionSnack('Not signed in as parent.', isError: true);
+      }
       return;
     }
-    _autoPinnedLbsDeviceIds.add(deviceId);
-    unawaited(_pinDeviceToMyExactGps(quiet: true));
+    try {
+      await _parentDeviceService.clearPhoneGpsPinForLiveTracking(
+        parentUid: parentUid,
+        deviceId: deviceId,
+      );
+      if (!mounted) return;
+      setState(() {
+        _childLocationSource = 'awaiting_device_gps';
+        _childLocationRevision++;
+        _latestDeviceDocData = {
+          ..._latestDeviceDocData,
+          'locationSource': 'awaiting_device_gps',
+        };
+      });
+      if (!quiet) {
+        _showActionSnack(
+          'Live tracker mode on — Aya\'s pin will move when the device sends GPS.',
+        );
+      }
+      if (_childUid.isNotEmpty) {
+        unawaited(_loadChildData(_childUid));
+      }
+    } catch (e) {
+      if (!quiet) {
+        _showActionSnack(
+          e.toString().replaceFirst('Bad state: ', ''),
+          isError: true,
+        );
+      } else {
+        debugPrint('[LIVE TRACKING] Auto-clear parent pin failed: $e');
+      }
+    }
   }
 
   Future<void> _acknowledgeAlert(String alertId) async {
@@ -1027,12 +1112,15 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           _deviceName = 'No linked device';
           _deviceLocation = 'Unknown';
           _deviceStatus = 'offline';
+          _deviceLastSeen = null;
           _childDeviceCoordinates = null;
           _childLastLocationUpdate = null;
+          _childAccuracyMeters = null;
           _childLocationSharingEnabled = true;
           _childGpsAvailable = false;
           _childLocationAgeLabel = '';
           _childLocationSource = 'none';
+          _childLocationRevision = 0;
         });
       }
 
@@ -1218,12 +1306,25 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     return (raw ?? '').toString().trim().toLowerCase();
   }
 
+  /// True satellite / device GNSS only — never parent phone pins.
   bool _isSatelliteGpsSource(String source) {
     return source == 'fresh_gps' ||
         source == 'device_gps' ||
-        source == 'gps' ||
-        source == 'phone_gps_exact' ||
-        source.startsWith('phone_gps');
+        source == 'gps';
+  }
+
+  /// Online from recent heartbeat (lastSeen), not from a stale status string.
+  bool _isDeviceCommunicating([Map<String, dynamic>? deviceData]) {
+    final data = deviceData ?? _latestDeviceDocData;
+    final beat = _asLocalDateTime(
+      data['lastSeen'] ?? data['updatedAt'] ?? _deviceLastSeen,
+    );
+    if (beat == null) return false;
+    // Wrong modem years are not live presence (matches ManagedDevice).
+    if (beat.toUtc().isBefore(DateTime.utc(2026, 1, 1))) return false;
+    final age = DateTime.now().difference(beat);
+    if (age.isNegative) return true;
+    return age.inSeconds <= AppConfig.deviceOnlineTimeoutSeconds;
   }
 
   bool _isApproximateLbsSource(String source) {
@@ -1234,19 +1335,37 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         source == 'cell';
   }
 
+  double? _readAccuracyMeters(Map<String, dynamic>? data) {
+    if (data == null) return null;
+    final raw = data['accuracyMeters'] ??
+        data['accuracy'] ??
+        data['gpsAccuracy'] ??
+        data['hdop'];
+    if (raw is num && raw.toDouble().isFinite && raw.toDouble() > 0) {
+      return raw.toDouble();
+    }
+    if (raw is String) {
+      final parsed = double.tryParse(raw.trim());
+      if (parsed != null && parsed.isFinite && parsed > 0) return parsed;
+    }
+    return null;
+  }
+
   /// Pick the most accurate live child fix.
   ///
-  /// Priority (Safewalk ESP32 first, per product requirement):
-  /// 1. Fresh device satellite GPS (FRESH_GPS / device_gps)
-  /// 2. Fresh student phone GPS (when sharing enabled)
-  /// 3. Recent device last_known (not LBS)
-  /// 4. Older phone / device coords as last-known
+  /// Priority:
+  /// 1. Fresh device satellite GPS — only when lastGps* stamps are fresh
+  ///    (never lastSeen/heartbeat alone).
+  /// 2. Fresh student phone GPS when sharing is on.
+  /// 3. When both are fresh, prefer the newer stamp (person vs tracker).
+  /// 4. Stale last-known device / phone / LBS — labeled, never as LIVE.
   /// Never prefer cellular LBS over a real GPS fix — LBS snaps to towers.
   ({
     LatLng? coords,
     String source,
     DateTime? updatedAt,
     bool fromStudentPhone,
+    double? accuracyMeters,
   }) _resolveBestChildLocation({
     required Map<String, dynamic> childData,
     Map<String, dynamic>? deviceData,
@@ -1267,33 +1386,46 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       childData['locationSource'] ?? childData['gpsSource'],
     );
     final sharingEnabled = childData['locationSharingEnabled'] != false;
+    final deviceAccuracy = _readAccuracyMeters(deviceData);
+    final studentAccuracy = _readAccuracyMeters(childData);
 
-    final deviceUpdated = _asLocalDateTime(
-      deviceData?['lastLocationUpdate'] ??
-          deviceData?['lastSeen'] ??
-          deviceData?['updatedAt'],
+    // GPS freshness stamps only — NEVER lastSeen/updatedAt from heartbeats.
+    // Heartbeats refresh presence without moving coordinates and caused the
+    // parent/child "same place but far apart" LIVE mismatch.
+    DateTime? deviceUpdated = _asLocalDateTime(
+      deviceData?['lastGpsServerAt'] ??
+          deviceData?['lastGpsUpdate'] ??
+          deviceData?['lastLocationUpdate'] ??
+          deviceData?['gpsTimestamp'],
     );
-    final studentUpdated = _asLocalDateTime(childData['lastLocationUpdate']);
+    if (deviceUpdated != null &&
+        deviceUpdated.toUtc().isBefore(DateTime.utc(2026, 1, 1))) {
+      deviceUpdated = null;
+    }
+    final studentUpdated = _asLocalDateTime(
+      childData['lastGpsServerAt'] ??
+          childData['lastGpsUpdate'] ??
+          childData['lastLocationUpdate'],
+    );
 
     bool isFresh(DateTime? ts, {Duration maxAge = const Duration(minutes: 3)}) {
       if (ts == null) return false;
       final age = DateTime.now().difference(ts);
-      return !age.isNegative && age <= maxAge;
+      if (age.isNegative) return true;
+      return age <= maxAge;
     }
 
     final deviceIsSatellite = deviceValid &&
         (_isSatelliteGpsSource(deviceSource) ||
-            // Firmware sometimes omits source while still writing a true fix.
-            (deviceSource.isEmpty || deviceSource == 'none') &&
-                deviceUpdated != null);
-    final deviceIsFreshSatellite =
-        deviceIsSatellite && !_isApproximateLbsSource(deviceSource) &&
-            (isFresh(deviceUpdated) ||
-                deviceSource == 'fresh_gps' ||
-                deviceSource == 'device_gps' ||
-                deviceSource == 'gps');
+            ((deviceSource.isEmpty || deviceSource == 'none') &&
+                deviceUpdated != null));
+    final deviceIsFreshSatellite = deviceIsSatellite &&
+        !_isApproximateLbsSource(deviceSource) &&
+        isFresh(deviceUpdated);
     final deviceIsLbs =
         deviceValid && _isApproximateLbsSource(deviceSource);
+    final deviceIsParentPin =
+        deviceValid && deviceSource == 'phone_gps_exact';
 
     final studentIsPhone = studentValid &&
         sharingEnabled &&
@@ -1303,17 +1435,53 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     final studentIsFreshPhone =
         studentIsPhone && isFresh(studentUpdated);
 
-    // 1) Fresh ESP32 / tracker satellite GPS wins.
+    // Linked Safewalk tracker: device GNSS always wins when fresh — student
+    // phone is a separate stream and must not hide a moving ESP32/NEO-6M fix.
     if (deviceIsFreshSatellite && !deviceIsLbs) {
       return (
         coords: deviceCoords,
-        source: deviceSource.isEmpty ? 'fresh_gps' : deviceSource,
+        source: deviceSource.isEmpty ? 'device_gps' : deviceSource,
         updatedAt: deviceUpdated ?? studentUpdated,
         fromStudentPhone: false,
+        accuracyMeters: deviceAccuracy,
       );
     }
 
-    // 2) Fresh student phone GPS (only when sharing is on).
+    // Firmware GPS newer than a manual parent pin — use live tracker fix.
+    if (deviceIsParentPin && deviceValid && deviceData != null) {
+      final pinAt = _asLocalDateTime(deviceData['exactGpsPinnedAt']);
+      final gpsAt = _asLocalDateTime(
+        deviceData['lastGpsServerAt'] ??
+            deviceData['lastGpsUpdate'] ??
+            deviceData['gpsTimestamp'],
+      );
+      if (gpsAt != null &&
+          isFresh(gpsAt) &&
+          (pinAt == null || !gpsAt.isBefore(pinAt))) {
+        return (
+          coords: deviceCoords,
+          source: 'device_gps',
+          updatedAt: gpsAt,
+          fromStudentPhone: false,
+          accuracyMeters: deviceAccuracy,
+        );
+      }
+      final altSource = _normalizeLocationSource(
+        deviceData['gpsSource'] ?? deviceData['lastGpsSource'],
+      );
+      if (_isSatelliteGpsSource(altSource) &&
+          isFresh(deviceUpdated) &&
+          deviceUpdated != null) {
+        return (
+          coords: deviceCoords,
+          source: altSource,
+          updatedAt: deviceUpdated,
+          fromStudentPhone: false,
+          accuracyMeters: deviceAccuracy,
+        );
+      }
+    }
+
     if (studentIsFreshPhone) {
       return (
         coords: studentCoords,
@@ -1322,36 +1490,49 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             : 'phone_gps',
         updatedAt: studentUpdated ?? deviceUpdated,
         fromStudentPhone: true,
+        accuracyMeters: studentAccuracy,
       );
     }
 
-    // 3) Device last_known / unlabeled non-LBS coords.
-    if (deviceValid && !deviceIsLbs) {
+    if (deviceValid && !deviceIsLbs && !deviceIsParentPin) {
       return (
         coords: deviceCoords,
         source: deviceSource.isEmpty ? 'last_known' : deviceSource,
         updatedAt: deviceUpdated ?? studentUpdated,
         fromStudentPhone: false,
+        accuracyMeters: deviceAccuracy,
       );
     }
 
-    // 4) Any student phone coords (possibly stale) when sharing on.
+    if (deviceIsParentPin) {
+      final pinAt = _asLocalDateTime(deviceData?['exactGpsPinnedAt']) ??
+          deviceUpdated;
+      return (
+        coords: deviceCoords,
+        source: 'phone_gps_exact',
+        updatedAt: pinAt ?? studentUpdated,
+        fromStudentPhone: false,
+        accuracyMeters: deviceAccuracy ?? studentAccuracy,
+      );
+    }
+
     if (studentValid && sharingEnabled) {
       return (
         coords: studentCoords,
         source: studentSource.isEmpty ? 'phone_gps' : studentSource,
         updatedAt: studentUpdated ?? deviceUpdated,
         fromStudentPhone: true,
+        accuracyMeters: studentAccuracy,
       );
     }
 
-    // 5) LBS only as last resort — label clearly so UI shows outdated/approx.
     if (deviceValid) {
       return (
         coords: deviceCoords,
         source: deviceSource.isEmpty ? 'lbs_approximate' : deviceSource,
         updatedAt: deviceUpdated,
         fromStudentPhone: false,
+        accuracyMeters: deviceAccuracy,
       );
     }
 
@@ -1361,6 +1542,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         source: studentSource.isEmpty ? 'phone_gps' : studentSource,
         updatedAt: studentUpdated,
         fromStudentPhone: true,
+        accuracyMeters: studentAccuracy,
       );
     }
 
@@ -1369,6 +1551,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       source: 'none',
       updatedAt: null,
       fromStudentPhone: false,
+      accuracyMeters: null,
     );
   }
 
@@ -1389,21 +1572,26 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     );
     final bestCoords = resolved.coords;
     final useStudentSource = resolved.fromStudentPhone;
+    final priorCoords = _childDeviceCoordinates;
 
     setState(() {
       _childUid = childUid;
       _childName = childName;
       _childPhone = childPhone;
       _childLocationSource = resolved.source;
+      _childAccuracyMeters = resolved.accuracyMeters;
 
       if (deviceData != null) {
         _deviceId = (deviceData['deviceId'] ?? deviceDocId ?? childDeviceId)
             .toString();
         _deviceName = (deviceData['deviceName'] ?? 'Emergency Device')
             .toString();
-        _deviceStatus = (deviceData['status'] ?? 'active')
-            .toString()
-            .toLowerCase();
+        _deviceLastSeen = _asLocalDateTime(
+          deviceData['lastSeen'] ?? deviceData['updatedAt'],
+        );
+        // Presence from heartbeat — never treat an old status string as online.
+        _deviceStatus =
+            _isDeviceCommunicating(deviceData) ? 'online' : 'offline';
       } else {
         _deviceId = childDeviceId.isNotEmpty
             ? childDeviceId
@@ -1411,10 +1599,26 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         _deviceName = childDeviceId.isNotEmpty
             ? 'Unknown Tracker'
             : '${childName.isNotEmpty ? childName : 'Student'}\'s Phone';
-        _deviceStatus = bestCoords != null ? 'active' : 'offline';
+        _deviceLastSeen = null;
+        // Phone-only child: online when student session reports active sharing.
+        _deviceStatus = _childSessionActive && bestCoords != null
+            ? 'online'
+            : 'offline';
       }
 
       _childDeviceCoordinates = bestCoords;
+      if (!_coordsEqual(priorCoords, bestCoords)) {
+        _childLocationRevision++;
+        final old = priorCoords;
+        final neu = bestCoords;
+        debugPrint(
+          '[LIVE TRACKING] Marker position '
+          'student=$childUid device=${deviceData?['deviceId'] ?? childDeviceId} '
+          'old=${old == null ? "—" : _formatCoordinateValue(old)} '
+          'new=${neu == null ? "—" : _formatCoordinateValue(neu)} '
+          'source=${resolved.source} rev=$_childLocationRevision',
+        );
+      }
       _childGpsAvailable = bestCoords != null && !_isDefaultManila(bestCoords);
       if (bestCoords != null && !_isDefaultManila(bestCoords)) {
         final src = resolved.source.toUpperCase();
@@ -1450,9 +1654,9 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       final lastUpdateDt = resolved.updatedAt;
       _childLastLocationUpdate = lastUpdateDt;
 
-      // When device only has tower LBS (or cleared placeholder), auto-pin this
-      // parent's phone GPS once per session so the map isn't kilometers off.
-      _maybeAutoPinLbsWithPhoneGps(deviceData);
+      // Do NOT auto-overwrite device coordinates with the parent's phone GPS.
+      // That freezes the child marker on the parent's location and breaks live
+      // tracking. Manual pin remains available via the map action.
 
       // Heal device docs stuck on "Location removed" once we have a real fix.
       if (bestCoords != null &&
@@ -1502,6 +1706,22 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             : '$_childLocationAgeLabel · approx';
       }
     });
+
+    // Parent pin freezes Child status (STALE) while Parent GPS stays Live.
+    // Clear it once so firmware GPS can drive Aya's pin and status.
+    final logicalId = _deviceId.trim();
+    if (resolved.source == 'phone_gps_exact' &&
+        deviceData != null &&
+        logicalId.isNotEmpty &&
+        _autoClearedParentPinDeviceId != logicalId &&
+        _isDeviceCommunicating(deviceData)) {
+      _autoClearedParentPinDeviceId = logicalId;
+      debugPrint(
+        '[LIVE TRACKING] Auto-clearing phone_gps_exact on $logicalId '
+        'so child status can follow live device GPS',
+      );
+      unawaited(_useLiveSafewalkDeviceGps(quiet: true));
+    }
   }
 
   void _subscribeToChildRealtimeLocation({
@@ -1544,56 +1764,86 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           });
     }
 
-    final resolvedDocId = (directDeviceDocId != null && directDeviceDocId.isNotEmpty)
-        ? directDeviceDocId
-        : null;
+    _listenForDeviceByField(
+      childUid: childUid,
+      childDeviceId: childDeviceId,
+      rawPhone: rawPhone,
+      preferredDocId: directDeviceDocId,
+    );
+  }
 
-    if (resolvedDocId != null) {
-      _childDeviceStreamSub = _firestore
-          .collection('devices')
-          .doc(resolvedDocId)
-          .snapshots()
-          .listen((docSnap) {
-            if (!docSnap.exists || docSnap.data() == null) {
-              if (childDeviceId.isNotEmpty && childDeviceId != resolvedDocId) {
-                _listenForDeviceByField(
-                  childUid: childUid,
-                  childDeviceId: childDeviceId,
-                  rawPhone: rawPhone,
-                );
-              }
-              return;
-            }
-            _latestDeviceDocData = docSnap.data()!;
-            _applyResolvedChildAndDeviceState(
-              childUid: childUid,
-              childData: _latestChildDocData,
-              deviceData: _latestDeviceDocData,
-              deviceDocId: docSnap.id,
+  void _listenDeviceDoc({
+    required String childUid,
+    required String childDeviceId,
+    required String rawPhone,
+    required String listenDocId,
+  }) {
+    if (listenDocId.isEmpty) return;
+    _childDeviceStreamSub?.cancel();
+    debugPrint(
+      '[LIVE TRACKING] Subscribing devices/$listenDocId '
+      '(logical=$childDeviceId student=$childUid)',
+    );
+    _childDeviceStreamSub = _firestore
+        .collection('devices')
+        .doc(listenDocId)
+        .snapshots()
+        .listen((docSnap) {
+          if (!docSnap.exists || docSnap.data() == null) {
+            debugPrint(
+              '[LIVE TRACKING] devices/$listenDocId missing — '
+              'retry field lookup',
             );
-          }, onError: (e) {
-            debugPrint('Parent child device doc stream error: $e');
             _listenForDeviceByField(
               childUid: childUid,
               childDeviceId: childDeviceId,
               rawPhone: rawPhone,
             );
-          });
-    } else {
-      _listenForDeviceByField(
-        childUid: childUid,
-        childDeviceId: childDeviceId,
-        rawPhone: rawPhone,
-      );
-    }
+            return;
+          }
+          final data = docSnap.data()!;
+          final lat = data['latitude'] ?? data['lat'];
+          final lng = data['longitude'] ?? data['lng'] ?? data['lon'];
+          debugPrint(
+            '[LIVE TRACKING] Snapshot devices/${docSnap.id} '
+            'fromCache=${docSnap.metadata.isFromCache} '
+            'lat=$lat lng=$lng '
+            'source=${data['locationSource']}',
+          );
+          _latestDeviceDocData = data;
+          _applyResolvedChildAndDeviceState(
+            childUid: childUid,
+            childData: _latestChildDocData,
+            deviceData: _latestDeviceDocData,
+            deviceDocId: docSnap.id,
+          );
+        }, onError: (e) {
+          debugPrint('Parent child device doc stream error: $e');
+          _listenForDeviceByField(
+            childUid: childUid,
+            childDeviceId: childDeviceId,
+            rawPhone: rawPhone,
+          );
+        });
   }
 
   void _listenForDeviceByField({
     required String childUid,
     required String childDeviceId,
     required String rawPhone,
+    String? preferredDocId,
   }) {
     _childDeviceStreamSub?.cancel();
+    final logical = childDeviceId.trim();
+    if (logical.startsWith('safewalk_device_')) {
+      _listenDeviceDoc(
+        childUid: childUid,
+        childDeviceId: childDeviceId,
+        rawPhone: rawPhone,
+        listenDocId: logical,
+      );
+      return;
+    }
     final Query<Map<String, dynamic>> devQuery;
     if (childDeviceId.isNotEmpty) {
       devQuery = _firestore
@@ -1621,12 +1871,27 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
 
     _childDeviceStreamSub = devQuery.snapshots().listen((snap) {
       if (snap.docs.isEmpty) return;
-      _latestDeviceDocData = snap.docs.first.data();
+      final doc = snap.docs.first;
+      _latestDeviceDocData = doc.data();
+      final listenId = _firestoreDeviceListenDocId(
+        logicalDeviceId: childDeviceId,
+        discoveredDocId: preferredDocId ?? doc.id,
+        deviceData: _latestDeviceDocData,
+      );
+      if (listenId != doc.id) {
+        _listenDeviceDoc(
+          childUid: childUid,
+          childDeviceId: childDeviceId,
+          rawPhone: rawPhone,
+          listenDocId: listenId,
+        );
+        return;
+      }
       _applyResolvedChildAndDeviceState(
         childUid: childUid,
         childData: _latestChildDocData,
         deviceData: _latestDeviceDocData,
-        deviceDocId: snap.docs.first.id,
+        deviceDocId: doc.id,
       );
     }, onError: (e) {
       debugPrint('Parent child device stream error: $e');
@@ -1955,12 +2220,15 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           _deviceName = 'No linked device';
           _deviceLocation = 'Unknown';
           _deviceStatus = 'offline';
+          _deviceLastSeen = null;
           _childDeviceCoordinates = null;
           _childLastLocationUpdate = null;
+          _childAccuracyMeters = null;
           _childLocationSharingEnabled = true;
           _childGpsAvailable = false;
           _childLocationAgeLabel = '';
           _childLocationSource = 'none';
+          _childLocationRevision = 0;
         });
       }
       _showActionSnack('Settings saved.');
@@ -3388,14 +3656,6 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   }
 
   Widget _buildChildTab() {
-    final parentUidForAlerts = _parentUid.isEmpty
-        ? FirebaseAuth.instance.currentUser?.uid ?? ''
-        : _parentUid;
-    final linkedNameByUid = _linkedStudentNamesByUid;
-    final linkedDeviceIds = _linkedStudents
-        .map((s) => s.deviceId.trim())
-        .where((id) => id.isNotEmpty && id != 'Not linked')
-        .toList();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -3468,208 +3728,6 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         ),
         const SizedBox(height: 8),
         _buildChildMapCard(),
-        const SizedBox(height: 16),
-        _buildSectionLabel('SOS LOCATION'),
-        const SizedBox(height: 10),
-        _buildDashboardPanel(
-          title: 'Child SOS',
-          subtitle: 'LOCATION WHERE SOS WAS SENT',
-          children: [
-            StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-              stream: _guardianAlertStream(
-                parentUidForAlerts,
-                linkedDeviceIds,
-              ),
-              builder: (context, snapshot) {
-                String sosStatus = 'NO SOS YET';
-                String sosTime = '-';
-                String sosLocation = 'No SOS location yet';
-                String sosSender = 'No sender yet';
-                String latestAlertId = '';
-                String latestAlertRawStatus = '';
-
-                if (snapshot.hasData && snapshot.data!.docs.isNotEmpty) {
-                  final docs =
-                      snapshot.data!.docs.where((doc) {
-                        final data = doc.data();
-                        final alertType = (data['type'] ?? '')
-                            .toString()
-                            .toLowerCase();
-                        final isEmergency =
-                            alertType == 'sos' ||
-                            alertType == 'voice_help' ||
-                            alertType == 'emergency';
-                        return isEmergency && _doesAlertMatchParent(data);
-                      }).toList()..sort((a, b) {
-                        final aData = a.data();
-                        final bData = b.data();
-                        final aStatus = (aData['status'] ?? '').toString().toLowerCase();
-                        final bStatus = (bData['status'] ?? '').toString().toLowerCase();
-                        int priority(String s) {
-                          if (s == 'active' || s == 'verifying_speech') return 0;
-                          if (s == 'responded' ||
-                              s == 'acknowledged' ||
-                              s == 'not_resolved') {
-                            return 1;
-                          }
-                          return 2;
-                        }
-                        final pA = priority(aStatus);
-                        final pB = priority(bStatus);
-                        if (pA != pB) {
-                          return pA.compareTo(pB);
-                        }
-                        final aTs = aData['timestamp'] as Timestamp?;
-                        final bTs = bData['timestamp'] as Timestamp?;
-                        return (bTs?.millisecondsSinceEpoch ?? 0).compareTo(
-                          aTs?.millisecondsSinceEpoch ?? 0,
-                        );
-                      });
-
-                  if (docs.isNotEmpty) {
-                    final latest = docs.first.data();
-                    latestAlertId = docs.first.id;
-                    final latestSosCoordinate = _resolveSosMapPoint(latest);
-                    sosSender = _resolveStudentNameFromAlert(
-                      latest,
-                      linkedNameByUid: linkedNameByUid,
-                    );
-                    final fallbackLocation = (latest['location'] ?? '')
-                        .toString()
-                        .trim();
-                    final latestStatus = (latest['status'] ?? '')
-                        .toString()
-                        .toLowerCase();
-                    latestAlertRawStatus = latestStatus;
-                    final isActive =
-                        latestStatus == 'active' ||
-                        latestStatus == 'verifying_speech';
-                    final isAck = latestStatus == 'acknowledged';
-                    final isResolved = latestStatus == 'resolved';
-                    final isFalseAlarm =
-                        latestStatus == 'false_alarm' ||
-                        latestStatus == 'cancelled_false_trigger';
-
-                    String sosLocOrFallback(String emptyLabel) {
-                      if (latestSosCoordinate != null) {
-                        return _formatCoordinateValue(latestSosCoordinate);
-                      }
-                      if (_isPlaceholderLocationText(fallbackLocation)) {
-                        return emptyLabel;
-                      }
-                      return fallbackLocation;
-                    }
-
-                    if (isActive) {
-                      sosStatus = 'ACTIVE';
-                      sosLocation = sosLocOrFallback('No SOS location yet');
-                    } else if (isAck) {
-                      sosStatus = 'ACKNOWLEDGED';
-                      sosLocation = sosLocOrFallback('Tracking child...');
-                    } else if (latestStatus == 'not_resolved') {
-                      sosStatus = 'NOT RESOLVED';
-                      sosLocation = latestSosCoordinate != null
-                          ? _formatCoordinateValue(latestSosCoordinate)
-                          : fallbackLocation.isEmpty
-                          ? 'Still searching...'
-                          : fallbackLocation;
-                    } else if (latestStatus == 'responded') {
-                      sosStatus = 'ADMIN RESPONDED';
-                      sosLocation = latestSosCoordinate != null
-                          ? _formatCoordinateValue(latestSosCoordinate)
-                          : fallbackLocation.isEmpty
-                          ? 'Admin responded...'
-                          : fallbackLocation;
-                    } else if (isResolved) {
-                      sosStatus = 'RESOLVED';
-                      sosLocation = 'Location removed (Issue fixed)';
-                    } else if (isFalseAlarm) {
-                      sosStatus = 'FALSE ALARM (CHILD SAFE)';
-                      sosLocation = 'Child cancelled - miss clicked device';
-                    } else {
-                      sosStatus = 'NO SOS YET';
-                      sosLocation = 'No SOS location yet';
-                    }
-                    sosTime = _formatTimestamp(
-                      latest['timestamp'] as Timestamp?,
-                    );
-                  }
-                }
-
-                return Column(
-                  children: [
-                    _buildDashboardRow('SOS Sent By', sosSender),
-                    const SizedBox(height: 8),
-                    _buildDashboardRow('SOS Status', sosStatus),
-                    const SizedBox(height: 8),
-                    _buildDashboardRow('Last SOS Time', sosTime),
-                    const SizedBox(height: 8),
-                    _buildDashboardRow('SOS Location', sosLocation),
-                    if (_linkedStudents.length > 1) ...[
-                      const SizedBox(height: 8),
-                      _buildDashboardRow(
-                        'Connected Children',
-                        _linkedStudents.length.toString(),
-                      ),
-                    ],
-                    const SizedBox(height: 14),
-                    SizedBox(
-                      width: double.infinity,
-                      child: Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          _buildPanelAction(
-                            label: 'ALERT HISTORY',
-                            onTap: _showAlertHistorySheet,
-                          ),
-                          if (latestAlertId.isNotEmpty) ...[
-                            if (latestAlertRawStatus == 'active' ||
-                                latestAlertRawStatus == 'verifying_speech')
-                              _buildPanelAction(
-                                label: 'ACKNOWLEDGE',
-                                onTap: () => _acknowledgeAlert(latestAlertId),
-                              )
-                            else if (latestAlertRawStatus == 'acknowledged') ...[
-                              _buildPanelAction(
-                                label: 'DONE',
-                                onTap: () => _resolveAlertDone(latestAlertId),
-                              ),
-                              _buildPanelAction(
-                                label: 'NOT RESOLVED',
-                                onTap: () => _markAlertNotResolved(latestAlertId),
-                              ),
-                            ] else if (latestAlertRawStatus == 'not_resolved' ||
-                                latestAlertRawStatus == 'responded')
-                              _buildPanelAction(
-                                label: 'DONE',
-                                onTap: () => _resolveAlertDone(latestAlertId),
-                              )
-                            else if (latestAlertRawStatus == 'false_alarm' ||
-                                latestAlertRawStatus == 'cancelled_false_trigger')
-                              _buildPanelAction(
-                                label: 'FALSE ALARM (SAFE)',
-                                onTap: () async => _showActionSnack(
-                                  "Student reported this alert as a false alarm (miss-clicked device).",
-                                ),
-                              )
-                            else if (latestAlertRawStatus == 'resolved')
-                              _buildPanelAction(
-                                label: 'DONE (FIXED)',
-                                onTap: () async => _showActionSnack(
-                                  "The issue is already been fixed.",
-                                ),
-                              ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                );
-              },
-            ),
-          ],
-        ),
       ],
     );
   }
@@ -4135,8 +4193,9 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         });
 
         final hasSosPoints = sosMarkersWithPoint > 0;
-        final childOnline = _deviceStatus.toLowerCase() == 'active' ||
-            _deviceStatus.toLowerCase() == 'online';
+        // Heartbeat-based presence (lastSeen), independent of GPS fix quality.
+        final childOnline = _isDeviceCommunicating() ||
+            (_deviceId.startsWith('Student Device') && _childSessionActive);
 
         Widget mapActionChip({
           required String label,
@@ -4288,9 +4347,14 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           unawaited(_loadChildData(_childUid));
         }
 
-        // During an open SOS, keep the child pin on the SOS/device fix so the
-        // map is never stuck on Manila while the alert banner is visible.
-        final trackingPoint = latestSosPoint ?? _childDeviceCoordinates;
+        // Live child marker must follow realtime device/student GPS.
+        // SOS keeps its own markers/circles — do not freeze the live pin on
+        // the SOS snapshot while the device continues to move.
+        final liveDevicePoint = _childDeviceCoordinates != null &&
+                !_isDefaultManila(_childDeviceCoordinates)
+            ? _childDeviceCoordinates
+            : null;
+        final trackingPoint = liveDevicePoint ?? latestSosPoint;
         final trackingGpsAvailable = trackingPoint != null &&
             !_isDefaultManila(trackingPoint);
         final trackingLabel = trackingPoint != null
@@ -4298,6 +4362,14 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             : (_isPlaceholderLocationText(_deviceLocation)
                 ? 'No GPS yet'
                 : _deviceLocation);
+        final trackingSource = liveDevicePoint != null
+            ? _childLocationSource
+            : ((latestSosData?['locationSource'] ?? _childLocationSource)
+                .toString());
+        final trackingLastUpdate = liveDevicePoint != null
+            ? _childLastLocationUpdate
+            : (_asLocalDateTime(latestSosData?['timestamp']) ??
+                _childLastLocationUpdate);
 
         // Heal alert docs that still say "pending" once we have a map point.
         if (latestSosData != null &&
@@ -4322,18 +4394,20 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         }
 
         return LiveTrackingPanel(
+          key: ValueKey('live-tracking-$_childUid-$_deviceId'),
           childName: _childName,
           childPosition: trackingPoint,
           childLocationLabel: trackingLabel,
-          childLastUpdate: _childLastLocationUpdate ?? DateTime.now(),
+          childLastUpdate: trackingLastUpdate,
           childOnline: childOnline,
           childGpsAvailable: trackingGpsAvailable || _childGpsAvailable,
           childLocationSharingEnabled: _childLocationSharingEnabled,
           deviceStatus: _deviceStatus,
-          childLocationSource: latestSosPoint != null
-              ? ((latestSosData?['locationSource'] ?? _childLocationSource)
-                  .toString())
-              : _childLocationSource,
+          childLocationSource: trackingSource,
+          childAccuracyMeters: liveDevicePoint != null
+              ? _childAccuracyMeters
+              : null,
+          childLocationRevision: _childLocationRevision,
           sosMarkers: markers,
           sosCircles: circles,
           trackingEnabled: _liveTrackingEnabled,
@@ -4342,6 +4416,9 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             if (_childUid.isNotEmpty) await _loadChildData(_childUid);
           },
           onPinDeviceToMyGps: _pinDeviceToMyExactGps,
+          onUseLiveDeviceGps: _useLiveSafewalkDeviceGps,
+          childIsParentPinned:
+              trackingSource.trim().toLowerCase() == 'phone_gps_exact',
           overlayTopTrailing: sosActions,
           webMapFallback: () => _buildWebMapFallback(
             contextLabel: 'Parent Live Tracking',
@@ -4569,41 +4646,6 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                       color: AppColors.white,
                       fontSize: 11,
                       letterSpacing: 3,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: Material(
-              color: Colors.transparent,
-              borderRadius: BorderRadius.circular(10),
-              child: InkWell(
-                onTap: _changeRoleToStudent,
-                borderRadius: BorderRadius.circular(10),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 14,
-                  ),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: const Color(0xFFCB392B).withValues(alpha: 0.5),
-                    ),
-                  ),
-                  child: Text(
-                    'STUDENT ACCOUNTS RETIRED',
-                    style: TextStyle(
-                      fontFamily: _bf,
-                      color: const Color(0xFFCB392B),
-                      fontSize: 11,
-                      letterSpacing: 2,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -4848,12 +4890,28 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             runSpacing: 8,
             children: [
               _StatusPill(
-                label: _childSessionActive
-                    ? 'Student Online'
-                    : 'Student Offline',
-                dotColor: _childSessionActive
-                    ? const Color(0xFF4ADE80)
-                    : const Color(0xFFFF7F7F),
+                label: () {
+                  final hasDevice = _deviceId != 'Not linked' &&
+                      !_deviceId.startsWith('Student Device');
+                  if (hasDevice) {
+                    return _isDeviceCommunicating()
+                        ? 'Device Online'
+                        : 'Device Offline';
+                  }
+                  return _childSessionActive
+                      ? 'Student Online'
+                      : 'Student Offline';
+                }(),
+                dotColor: () {
+                  final hasDevice = _deviceId != 'Not linked' &&
+                      !_deviceId.startsWith('Student Device');
+                  final online = hasDevice
+                      ? _isDeviceCommunicating()
+                      : _childSessionActive;
+                  return online
+                      ? const Color(0xFF4ADE80)
+                      : const Color(0xFFFF7F7F);
+                }(),
               ),
               _StatusPill(
                 label: _deviceId == 'Not linked'

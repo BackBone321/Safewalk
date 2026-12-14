@@ -41,6 +41,12 @@
 #define I2S_PORT        I2S_NUM_0
 #define SAMPLE_RATE     EI_CLASSIFIER_FREQUENCY // Matches Edge Impulse trained sample rate (8kHz / 16kHz)
 
+// 0 = mic/I2S OFF so GPIO25 DTR + GPIO33 RI stay with the A7670 for GNSS/HTTP.
+// Voice HELP is disabled. Button SOS still works. Set to 1 to restore the mic.
+#ifndef ENABLE_MIC_I2S
+#define ENABLE_MIC_I2S  0
+#endif
+
 // Serial communication baud rate
 #define SERIAL_BAUD     115200
 #define MODEM_BAUD      115200
@@ -105,7 +111,8 @@ String gpsNmeaLineBuffer = "";
 // Emergency location freshness (do not silently treat stale cache as live GPS).
 const unsigned long GPS_FRESH_MAX_MS = 30000UL;       // <=30s = fresh GPS
 const unsigned long GPS_RECENT_CACHE_MS = 180000UL;   // <=3min acceptable as last_known
-const unsigned long GPS_SOS_FIX_WAIT_MS = 3000UL;     // was 8000 — don't delay SMS for long GNSS waits
+const unsigned long GPS_SOS_FIX_WAIT_MS = 25000UL;    // cold start indoors/window often >8s
+const unsigned long GPS_SYNC_INTERVAL_MS = 15000UL;   // poll GNSS + Firestore while walking
 const unsigned long GNSS_READY_WAIT_MS = 12000UL;     // wait for +CGNSSPWR: READY!
 
 // Probe results: avoid hammering unsupported AT commands every SOS.
@@ -207,7 +214,10 @@ bool queryA7670InternalGNSS(double& lat, double& lon);
 bool queryA7670CGPSINFO(double& lat, double& lon);
 bool queryA7670CellularLBS(double& lat, double& lon);
 bool syncDeviceCoordinatesToFirestore(double lat, double lon);
+bool syncNoGpsFixToFirestore();
 bool syncDeviceHeartbeatToFirestore();
+void processModemNmeaStream();
+bool isNmeaFixSentence(const String& sentence);
 bool reportSosSyncStatus(const char* status);
 bool waitHttpActionResult(int expectedMethod, int& httpCode, int& dataLen,
                           unsigned long timeoutMs);
@@ -306,28 +316,75 @@ void setup() {
   // Initialize Cellular SMS Subsystem (Text mode, GSM charset, SMS parameters)
   setupSMS();
 
-  // Warm LBS cache at boot (approximate only — never labeled as live GPS).
+  // Boot location: prefer satellite GNSS, keep LBS only as approximate cache.
   {
     double bootLat = 0.0, bootLon = 0.0;
-    Serial.println("[GPS] Warming emergency location cache (LBS)...");
-    if (queryA7670CellularLBS(bootLat, bootLon)) {
-      globalLbsLat = bootLat;
-      globalLbsLon = bootLon;
-      globalLastLbsTime = millis();
-      globalHasGPSFix = false;
-      globalLocationSource = "LBS_APPROXIMATE";
-      Serial.printf("[GPS] Boot LBS ready (approximate): %.5f, %.5f\n", bootLat, bootLon);
+    bool bootGotGps = false;
+    Serial.println("[GPS] Acquiring boot GPS fix...");
+    ensureGnssPoweredForSos();
+    processGPSStream();
+    unsigned long bootGpsStart = millis();
+    while (millis() - bootGpsStart < 5000UL) {
+      processGPSStream();
+      if (globalHasGPSFix && isValidLatLon(globalCurrentLat, globalCurrentLon) &&
+          gpsFixAgeMs() <= GPS_FRESH_MAX_MS) {
+        bootLat = globalCurrentLat;
+        bootLon = globalCurrentLon;
+        bootGotGps = true;
+        break;
+      }
+      if (gnssInfoCmdSupport != -1) {
+        if (queryA7670InternalGNSS(bootLat, bootLon) ||
+            queryA7670CGPSINFO(bootLat, bootLon)) {
+          bootGotGps = true;
+          break;
+        }
+      }
+      delay(200);
+    }
+
+    if (bootGotGps && isValidLatLon(bootLat, bootLon)) {
+      globalLocationSource = "FRESH_GPS";
+      Serial.printf("[GPS] Boot satellite fix ready: %.5f, %.5f\n", bootLat, bootLon);
+      syncDeviceCoordinatesToFirestore(bootLat, bootLon);
     } else {
-      Serial.println("[GPS] Boot LBS unavailable — SOS will query live if needed.");
+      Serial.println("[GPS] Boot satellite fix unavailable — warming LBS cache...");
+      if (queryA7670CellularLBS(bootLat, bootLon)) {
+        globalLbsLat = bootLat;
+        globalLbsLon = bootLon;
+        globalLastLbsTime = millis();
+        globalHasGPSFix = false;
+        globalLocationSource = "LBS_APPROXIMATE";
+        Serial.printf("[GPS] Boot LBS ready (approximate): %.5f, %.5f\n", bootLat, bootLon);
+        // Presence only — syncDeviceCoordinatesToFirestore skips LBS map overwrite.
+        syncDeviceHeartbeatToFirestore();
+      } else {
+        Serial.println("[GPS] Boot LBS unavailable — continuous loop will keep seeking GPS.");
+      }
     }
   }
 
+#if ENABLE_MIC_I2S
   // Initialize INMP441 I2S Microphone + Edge Impulse continuous classifier
   initI2SMicrophone();
   recoverMicrophoneListening();
+#else
+  // Mic disconnected in firmware: keep DTR LOW / RI as GPIO so GPS can use the modem.
+  pinMode(BOARD_PIN_DTR, OUTPUT);
+  digitalWrite(BOARD_PIN_DTR, LOW);
+  pinMode(BOARD_PIN_RI, INPUT);
+  i2sDriverInstalled = false;
+  ei_classifier_ready = false;
+  micPaused = true;
+  Serial.println("[GPS] MIC/I2S disabled (ENABLE_MIC_I2S=0) — DTR/RI free for GNSS.");
+#endif
 
   systemBootReadyTime = millis();
+#if ENABLE_MIC_I2S
   Serial.println("System Ready. Button SOS + voice HELP active.");
+#else
+  Serial.println("System Ready. Button SOS active. Voice HELP off (mic disabled for GPS).");
+#endif
   // If Serial still shows maps.google / "SAFEWALK SOS! HELP from" / CMS quirk,
   // this board is still running the OLD flash — re-upload this .ino.
   Serial.println("[SMS] FW build: short-HELP-no-URL + PS-SMS fallback (Smart LTE)");
@@ -483,31 +540,81 @@ void loop() {
     syncDeviceHeartbeatToFirestore();
     releaseModemBusToI2S();
   }
-  if (millis() - lastLocationSyncTime > 180000UL) {
+  if (!emergencyAlertBusy && millis() - lastLocationSyncTime > GPS_SYNC_INTERVAL_MS) {
     lastLocationSyncTime = millis();
     double currentLat = 0.0;
     double currentLon = 0.0;
     bool got = false;
+    processGPSStream();
     if (globalHasGPSFix && isValidLatLon(globalCurrentLat, globalCurrentLon) &&
-        gpsFixAgeMs() < 180000UL) {
+        gpsFixAgeMs() < GPS_RECENT_CACHE_MS) {
       currentLat = globalCurrentLat;
       currentLon = globalCurrentLon;
       globalLocationSource = (gpsFixAgeMs() <= GPS_FRESH_MAX_MS) ? "FRESH_GPS" : "last_known";
       got = true;
-    } else if (!modemOwnsSharedPins && i2sDriverInstalled && gnssInfoCmdSupport != -1) {
-      got = queryA7670InternalGNSS(currentLat, currentLon);
-      if (!got) got = queryA7670CGPSINFO(currentLat, currentLon);
     }
-    if (got && isValidLatLon(currentLat, currentLon)) {
-      syncDeviceCoordinatesToFirestore(currentLat, currentLon);
-      lastHeartbeatTime = millis(); // coordinate sync already refreshed lastSeen
+
+    // Always claim modem: T-A7670 GNSS is onboard (AT/NMEA on modem UART),
+    // not only the optional L76K UART. Skipping this left child GPS frozen.
+    claimModemBusFromI2S("LOCSYNC");
+    String ping;
+    if (!sendATCommand("AT", ping, 1500)) {
+      Serial.println("[GPS] Modem not ready after I2S release — skip GPS cycle");
+    } else {
+      ensureGnssPoweredForSos();
+      processModemNmeaStream();
+      processGPSStream();
+      if (!got && globalHasGPSFix && isValidLatLon(globalCurrentLat, globalCurrentLon) &&
+          gpsFixAgeMs() <= GPS_FRESH_MAX_MS) {
+        currentLat = globalCurrentLat;
+        currentLon = globalCurrentLon;
+        globalLocationSource = "FRESH_GPS";
+        got = true;
+      }
+      if (!got && gnssInfoCmdSupport != -1) {
+        got = queryA7670InternalGNSS(currentLat, currentLon);
+        if (!got) got = queryA7670CGPSINFO(currentLat, currentLon);
+        if (got && isValidLatLon(currentLat, currentLon)) {
+          globalLocationSource = "FRESH_GPS";
+        }
+      }
+      if (got && isValidLatLon(currentLat, currentLon)) {
+        if (syncDeviceCoordinatesToFirestore(currentLat, currentLon)) {
+          lastHeartbeatTime = millis();
+        }
+      } else {
+        Serial.println("[GPS] No satellite lock yet — keep sky view, wait for next cycle.");
+        if (syncNoGpsFixToFirestore()) {
+          lastHeartbeatTime = millis();
+        }
+      }
     }
+    releaseModemBusToI2S();
   }
 
   // GPS follow-up SMS disabled: guardians get SMS only on HELP/SOS detection,
   // never from a later location refresh in the continuous loop.
-  if (pendingEmergencySMSCoordinateUpdate) {
-    pendingEmergencySMSCoordinateUpdate = false;
+  // Firebase-only refresh after SOS is allowed when a better satellite fix arrives.
+  if (pendingEmergencySMSCoordinateUpdate && !emergencyAlertBusy) {
+    static unsigned long sosRefreshDeadlineMs = 0;
+    if (sosRefreshDeadlineMs == 0) {
+      sosRefreshDeadlineMs = millis() + 90000UL; // keep seeking a live fix for 90s
+    }
+    processGPSStream();
+    if (globalHasGPSFix && isValidLatLon(globalCurrentLat, globalCurrentLon) &&
+        gpsFixAgeMs() <= GPS_FRESH_MAX_MS) {
+      claimModemBusFromI2S("SOS_GPS_REFRESH");
+      globalLocationSource = "FRESH_GPS";
+      syncDeviceCoordinatesToFirestore(globalCurrentLat, globalCurrentLon);
+      releaseModemBusToI2S();
+      pendingEmergencySMSCoordinateUpdate = false;
+      sosRefreshDeadlineMs = 0;
+      Serial.println("[GPS] Post-SOS Firebase refresh with fresher satellite fix.");
+    } else if (millis() > sosRefreshDeadlineMs) {
+      pendingEmergencySMSCoordinateUpdate = false;
+      sosRefreshDeadlineMs = 0;
+      Serial.println("[GPS] Post-SOS refresh window expired — keeping last SOS coords.");
+    }
   }
 
   // 6. Periodically monitor incoming serial data and SMS notifications (+CMTI) from modem
@@ -534,9 +641,13 @@ void claimModemBusFromI2S(const char* reason) {
   micPaused = true;
   ei_classifier_ready = false;
   modemOwnsSharedPins = true;
-  delay(30); // let mic task observe the flag before driver uninstall
+  delay(20);
 
+  // Unblock micCaptureTask i2s_read before uninstall — otherwise GPIO25/33
+  // stay in I2S mode and outdoor GNSS/HTTP never get AT OK.
   if (i2sDriverInstalled) {
+    i2s_stop(I2S_PORT);
+    delay(40);
     esp_err_t err = i2s_driver_uninstall(I2S_PORT);
     i2sDriverInstalled = false;
     Serial.printf("[MODEM] I2S stopped for modem access (err=%d)\n", (int)err);
@@ -549,9 +660,16 @@ void claimModemBusFromI2S(const char* reason) {
   gpio_reset_pin((gpio_num_t)BOARD_PIN_RI);
   pinMode(BOARD_PIN_RI, INPUT);
 
-  delay(250);
+  delay(350);
   flushModemBuffer();
-  ensureModemResponsive("after reclaiming DTR/RI from I2S");
+  if (!ensureModemResponsive("after reclaiming DTR/RI from I2S")) {
+    digitalWrite(BOARD_PIN_DTR, HIGH);
+    delay(50);
+    digitalWrite(BOARD_PIN_DTR, LOW);
+    delay(300);
+    flushModemBuffer();
+    ensureModemResponsive("GPS/modem second try");
+  }
 }
 
 void releaseModemBusToI2S() {
@@ -981,6 +1099,7 @@ bool setupGPS() {
   // Optional mode / NMEA port switch — ignore ERROR on SKUs without GNSS.
   sendATCommand("AT+CGNSSMODE=3", resp, 2000);
   sendATCommand("AT+CGNSSPORTSWITCH=1,1", resp, 2000);
+  sendATCommand("AT+CGPSHOT", resp, 2000);  // hot-start if almanac present; ERROR is OK
 
   Serial.println("[GPS] External UART + onboard GNSS init done.");
   return true;
@@ -1052,8 +1171,10 @@ bool storeSatelliteFix(double lat, double lon, const char* via) {
 
 // Parses standard NMEA sentences ($GNGGA, $GPGGA, $GNRMC, $GPRMC) to extract exact lat/lon
 void parseNMEASentence(const String& sentence) {
+  const bool gga = sentence.indexOf("GGA") == 3;  // $xxGGA
+  const bool rmc = sentence.indexOf("RMC") == 3;
   // 1. Check GGA sentence for 3D fix
-  if (sentence.startsWith("$GNGGA") || sentence.startsWith("$GPGGA")) {
+  if (gga) {
     String fixStr = getField(sentence, ',', 6);
     int fix = fixStr.toInt();
     if (fix > 0) {
@@ -1071,9 +1192,7 @@ void parseNMEASentence(const String& sentence) {
         }
       }
     }
-  }
-  // 2. Check RMC sentence for navigation fix
-  else if (sentence.startsWith("$GNRMC") || sentence.startsWith("$GPRMC")) {
+  } else if (rmc) {
     String status = getField(sentence, ',', 2);
     if (status == "A") { // 'A' = Active / Valid fix
       String latStr = getField(sentence, ',', 3);
@@ -1093,22 +1212,48 @@ void parseNMEASentence(const String& sentence) {
   }
 }
 
+bool isNmeaFixSentence(const String& sentence) {
+  return sentence.startsWith("$GNGGA") || sentence.startsWith("$GPGGA") ||
+         sentence.startsWith("$GLGGA") || sentence.startsWith("$GBGGA") ||
+         sentence.startsWith("$GAGGA") ||
+         sentence.startsWith("$GNRMC") || sentence.startsWith("$GPRMC") ||
+         sentence.startsWith("$GLRMC") || sentence.startsWith("$GBRMC");
+}
+
 // Continuously reads and buffers NMEA data from the GPS UART
 void processGPSStream() {
   while (gpsSerial.available()) {
     char c = gpsSerial.read();
     if (c == '\n') {
       gpsNmeaLineBuffer.trim();
-      if (gpsNmeaLineBuffer.length() > 0) {
-        if (gpsNmeaLineBuffer.startsWith("$GNGGA") || gpsNmeaLineBuffer.startsWith("$GPGGA") ||
-            gpsNmeaLineBuffer.startsWith("$GNRMC") || gpsNmeaLineBuffer.startsWith("$GPRMC")) {
-          parseNMEASentence(gpsNmeaLineBuffer);
-        }
+      if (gpsNmeaLineBuffer.length() > 0 && isNmeaFixSentence(gpsNmeaLineBuffer)) {
+        parseNMEASentence(gpsNmeaLineBuffer);
       }
       gpsNmeaLineBuffer = "";
     } else if (c != '\r') {
       if (gpsNmeaLineBuffer.length() < 128) {
         gpsNmeaLineBuffer += c;
+      }
+    }
+  }
+}
+
+// T-A7670 onboard GNSS NMEA often arrives on the modem UART after PORTSWITCH.
+// Call only while the modem bus is claimed (not during AT command wait).
+void processModemNmeaStream() {
+  static String modemNmeaLineBuffer = "";
+  unsigned long t0 = millis();
+  while (modemSerial.available() && (millis() - t0) < 400) {
+    char c = (char)modemSerial.read();
+    if (c == '\n') {
+      modemNmeaLineBuffer.trim();
+      if (modemNmeaLineBuffer.length() > 0 && isNmeaFixSentence(modemNmeaLineBuffer)) {
+        parseNMEASentence(modemNmeaLineBuffer);
+      }
+      modemNmeaLineBuffer = "";
+    } else if (c != '\r') {
+      if (modemNmeaLineBuffer.length() < 128) {
+        modemNmeaLineBuffer += c;
       }
     }
   }
@@ -1576,9 +1721,17 @@ bool syncDeviceCoordinatesToFirestore(double lat, double lon) {
        globalLocationSource == "device_lbs" ||
        globalLocationSource == "lbs");
 
+  // Normalize source labels for Flutter / Cloud Functions freshness logic.
+  String firestoreSource = globalLocationSource;
+  if (globalLocationSource == "FRESH_GPS") {
+    firestoreSource = "device_gps";
+  } else if (globalLocationSource == "LBS_APPROXIMATE") {
+    firestoreSource = "device_lbs";
+  }
+
   Serial.printf(
       "[DEVICE SYNC] Updating Firestore (%s): Lat: %.7f, Lon: %.7f%s\n",
-      globalLocationSource.c_str(),
+      firestoreSource.c_str(),
       lat,
       lon,
       lbsOnly ? " [presence only — skip LBS map overwrite]" : "");
@@ -1601,13 +1754,19 @@ bool syncDeviceCoordinatesToFirestore(double lat, double lon) {
     jsonBody += "\"coordinates\":{\"geoPointValue\":{\"latitude\":" + String(lat, 7) + ",\"longitude\":" + String(lon, 7) + "}},";
     jsonBody += "\"latitude\":{\"doubleValue\":" + String(lat, 7) + "},";
     jsonBody += "\"longitude\":{\"doubleValue\":" + String(lon, 7) + "},";
-    jsonBody += "\"locationSource\":{\"stringValue\":\"" + globalLocationSource + "\"},";
+    jsonBody += "\"locationSource\":{\"stringValue\":\"" + firestoreSource + "\"},";
     jsonBody += "\"status\":{\"stringValue\":\"active\"},";
     jsonBody += "\"lastSeen\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
+    jsonBody += "\"lastGpsUpdate\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
+    jsonBody += "\"lastLocationUpdate\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
     jsonBody += "\"updatedAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"}";
     jsonBody += "}}";
     urlMask =
-        "?updateMask.fieldPaths=location&updateMask.fieldPaths=coordinates&updateMask.fieldPaths=latitude&updateMask.fieldPaths=longitude&updateMask.fieldPaths=locationSource&updateMask.fieldPaths=status&updateMask.fieldPaths=lastSeen&updateMask.fieldPaths=updatedAt&key=";
+        "?updateMask.fieldPaths=location&updateMask.fieldPaths=coordinates"
+        "&updateMask.fieldPaths=latitude&updateMask.fieldPaths=longitude"
+        "&updateMask.fieldPaths=locationSource&updateMask.fieldPaths=status"
+        "&updateMask.fieldPaths=lastSeen&updateMask.fieldPaths=lastGpsUpdate"
+        "&updateMask.fieldPaths=lastLocationUpdate&updateMask.fieldPaths=updatedAt&key=";
   }
 
   String url = "https://firestore.googleapis.com/v1/projects/";
@@ -1627,7 +1786,9 @@ bool syncDeviceCoordinatesToFirestore(double lat, double lon) {
 
   if (!sendATCommand("AT+HTTPINIT", response, 4000)) return false;
   sendATCommand("AT+HTTPSSL=1", response, 2000);
-  sendATCommand("AT+HTTPPARA=\"CID\",1", response, 2000);
+  if (!sendATCommand("AT+HTTPPARA=\"CID\",1", response, 2000)) {
+    sendATCommand("AT+HTTPPARA=\"CID\",0", response, 2000);
+  }
   sendATCommand("AT+HTTPPARA=\"SSLCFG\",0", response, 2000);
   sendATCommand("AT+HTTPPARA=\"URL\",\"" + url + "\"", response, 2000);
   sendATCommand("AT+HTTPPARA=\"CONTENT\",\"application/json\"", response, 2000);
@@ -1637,10 +1798,75 @@ bool syncDeviceCoordinatesToFirestore(double lat, double lon) {
   modemSerial.print(jsonBody);
   delay(500);
 
-  // Send PATCH (HTTP method 2 in A7670)
-  modemSerial.println("AT+HTTPACTION=2");
-  delay(1500);
+  // A7670: 5 = PATCH (2 is HEAD — previously broke continuous walking updates).
+  modemSerial.println("AT+HTTPACTION=5");
+  int httpCode = -1;
+  int dataLen = 0;
+  bool gotAction = waitHttpActionResult(5, httpCode, dataLen, 12000UL);
   sendATCommand("AT+HTTPTERM", response, 2000);
+  if (!gotAction || httpCode < 200 || httpCode >= 300) {
+    Serial.printf("[DEVICE SYNC] Firestore PATCH failed (code=%d)\n", httpCode);
+    return false;
+  }
+  Serial.printf("[DEVICE SYNC] Firestore PATCH OK (code=%d)\n", httpCode);
+  return true;
+}
+
+// Device is online but GNSS has no sky view (typical on a laptop desk).
+// Do not invent coordinates or overwrite a better pin.
+bool syncNoGpsFixToFirestore() {
+  String rfcTimestamp = getNetworkTimeRFC3339();
+  String jsonBody = "{\"fields\":{";
+  jsonBody += "\"locationSource\":{\"stringValue\":\"no_gps_fix\"},";
+  jsonBody += "\"gpsFixStatus\":{\"stringValue\":\"NO_FIX\"},";
+  jsonBody += "\"status\":{\"stringValue\":\"active\"},";
+  jsonBody += "\"lastSeen\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
+  jsonBody += "\"updatedAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"}";
+  jsonBody += "}}";
+  String urlMask =
+      "?updateMask.fieldPaths=locationSource&updateMask.fieldPaths=gpsFixStatus"
+      "&updateMask.fieldPaths=status&updateMask.fieldPaths=lastSeen"
+      "&updateMask.fieldPaths=updatedAt&key=";
+
+  Serial.println("[FIREBASE] Location upload started (no_gps_fix presence)");
+  String response;
+  flushModemBuffer();
+
+  String url = "https://firestore.googleapis.com/v1/projects/";
+  url += FIREBASE_PROJECT_ID;
+  url += "/databases/%28default%29/documents/devices/";
+  url += DEVICE_ID;
+  url += urlMask;
+  url += FIREBASE_API_KEY;
+
+  sendATCommand("AT+HTTPTERM", response, 2000);
+  delay(200);
+  if (!sendATCommand("AT+HTTPINIT", response, 4000)) {
+    Serial.println("[FIREBASE] Location upload failed");
+    return false;
+  }
+  sendATCommand("AT+HTTPSSL=1", response, 2000);
+  if (!sendATCommand("AT+HTTPPARA=\"CID\",1", response, 2000)) {
+    sendATCommand("AT+HTTPPARA=\"CID\",0", response, 2000);
+  }
+  sendATCommand("AT+HTTPPARA=\"SSLCFG\",0", response, 2000);
+  sendATCommand("AT+HTTPPARA=\"URL\",\"" + url + "\"", response, 2000);
+  sendATCommand("AT+HTTPPARA=\"CONTENT\",\"application/json\"", response, 2000);
+
+  modemSerial.println("AT+HTTPDATA=" + String(jsonBody.length()) + ",10000");
+  delay(200);
+  modemSerial.print(jsonBody);
+  delay(400);
+  modemSerial.println("AT+HTTPACTION=5");
+  int httpCode = -1;
+  int dataLen = 0;
+  bool gotAction = waitHttpActionResult(5, httpCode, dataLen, 12000UL);
+  sendATCommand("AT+HTTPTERM", response, 2000);
+  if (!gotAction || httpCode < 200 || httpCode >= 300) {
+    Serial.printf("[FIREBASE] Location upload failed (code=%d)\n", httpCode);
+    return false;
+  }
+  Serial.println("[FIREBASE] Location upload success (no_gps_fix)");
   return true;
 }
 
@@ -1677,6 +1903,7 @@ bool getGPSLocation(double& lat, double& lon) {
   bool gotFresh = false;
   while (millis() - waitStart < GPS_SOS_FIX_WAIT_MS) {
     processGPSStream();
+    processModemNmeaStream();
     if (globalHasGPSFix && isValidLatLon(globalCurrentLat, globalCurrentLon) &&
         gpsFixAgeMs() <= GPS_FRESH_MAX_MS) {
       gotFresh = true;
@@ -3506,7 +3733,8 @@ static void micCaptureTask(void* arg) {
     }
 
     size_t bytesRead = 0;
-    esp_err_t err = i2s_read(I2S_PORT, raw, sizeof(raw), &bytesRead, portMAX_DELAY);
+    // Timed read so claimModemBus can stop I2S (portMAX_DELAY blocked GNSS/AT).
+    esp_err_t err = i2s_read(I2S_PORT, raw, sizeof(raw), &bytesRead, pdMS_TO_TICKS(40));
     if (err != ESP_OK || bytesRead == 0) {
       vTaskDelay(pdMS_TO_TICKS(5));
       continue;
@@ -3576,6 +3804,10 @@ static void micCaptureTask(void* arg) {
 }
 
 bool initI2SMicrophone() {
+#if !ENABLE_MIC_I2S
+  Serial.println("[I2S] Skipped — ENABLE_MIC_I2S=0 (GPS test).");
+  return false;
+#endif
   Serial.println("[I2S] Initializing INMP441 (RIGHT channel + AGC) for Edge Impulse...");
 
   // If re-entering after an SOS, previous uninstall may have left pins as GPIO.
@@ -3941,6 +4173,14 @@ static void pauseMicrophoneForAlert() {
 
 // Restart listening from a clean state: after boot, after an SOS, or after a failed classify.
 void recoverMicrophoneListening() {
+#if !ENABLE_MIC_I2S
+  micPaused = true;
+  ei_classifier_ready = false;
+  i2sDriverInstalled = false;
+  pinMode(BOARD_PIN_DTR, OUTPUT);
+  digitalWrite(BOARD_PIN_DTR, LOW);
+  return;
+#endif
   micPaused = true;
   portENTER_CRITICAL(&micMux);
   micReadySlot = -1;
@@ -3987,6 +4227,9 @@ void recoverMicrophoneListening() {
 bool checkVoiceHelpTrigger() {
   serviceSosButtons();
   if (sosPressPending) return false;
+#if !ENABLE_MIC_I2S
+  return false;
+#endif
   serviceSerialVoiceCommands(); // REC training only — never returns SOS
   if (micTaskHandle == nullptr) return false;
 
@@ -4505,11 +4748,14 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
                   dynamicGuardianPhonesCsv.length() ? "yes" : "no");
   }
 
-  // Do not queue a second "location update" SMS after this alert.
+  // Queue Firebase-only GPS refresh after SOS when the first fix is not live satellite.
+  // Never send a second guardian SMS from this flag.
   pendingEmergencySMSCoordinateUpdate = false;
   pendingUpdateTriggerType = triggerSource;
 
-  // Prefer already-cached coords first so SMS is not delayed by GNSS waits.
+  // Accurate SOS: use fresh satellite cache immediately; otherwise always wait for a
+  // live GNSS attempt before falling back to last_known / age-gated LBS.
+  // Do NOT prefer boot LBS over a live outdoor GPS fix.
   double lat = 0.0;
   double lon = 0.0;
   processGPSStream();
@@ -4519,19 +4765,8 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
     lon = globalCurrentLon;
     globalLocationSource = "FRESH_GPS";
     Serial.println("[ALERT] Using fresh cached GPS for fast SMS.");
-  } else if (isValidLatLon(globalCurrentLat, globalCurrentLon) &&
-             gpsFixAgeMs() <= GPS_RECENT_CACHE_MS) {
-    lat = globalCurrentLat;
-    lon = globalCurrentLon;
-    globalLocationSource = "last_known";
-    Serial.println("[ALERT] Using last-known GPS for fast SMS.");
-  } else if (isValidLatLon(globalLbsLat, globalLbsLon)) {
-    lat = globalLbsLat;
-    lon = globalLbsLon;
-    globalLocationSource = "LBS_APPROXIMATE";
-    Serial.println("[ALERT] Using cached LBS for fast SMS.");
   } else {
-    // Bounded live attempt only when nothing usable is cached.
+    Serial.println("[ALERT] Acquiring live GPS for SOS (no stale LBS shortcut)...");
     getGPSLocation(lat, lon);
   }
 
@@ -4568,6 +4803,13 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
   Serial.println(firebaseSent ? "[ALERT] Firebase uploaded." : "[ALERT] Firebase failed.");
   if (isValidLatLon(lat, lon)) {
     syncDeviceCoordinatesToFirestore(lat, lon);
+  }
+
+  // If SOS had to use last_known / LBS, keep polling for a fresher satellite fix
+  // and push it to Firebase only (no second SMS).
+  if (globalLocationSource != "FRESH_GPS" && globalLocationSource != "device_gps") {
+    pendingEmergencySMSCoordinateUpdate = true;
+    Serial.println("[GPS] Will refresh Firebase if a fresher satellite fix arrives.");
   }
 
   if (triggerSource == "voice_help") {
