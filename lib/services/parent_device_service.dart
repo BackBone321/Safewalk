@@ -220,6 +220,17 @@ class ParentDeviceService {
           final deviceStatus =
               (data['status'] ?? 'active').toString().toLowerCase();
           if (deviceStatus == 'deleted') continue;
+          final regStatus = (data['registrationStatus'] ?? '')
+              .toString()
+              .toLowerCase()
+              .trim();
+          // Unpaired / deactivated devices must not reappear via ownership fallbacks.
+          if (regStatus == 'unpaired' ||
+              regStatus == 'deactivated' ||
+              regStatus == 'rejected') {
+            continue;
+          }
+          if (data['isActive'] == false && regStatus.isEmpty) continue;
 
           if (heal) {
             unawaited(_ensureAssignmentFromDevice(
@@ -1418,7 +1429,9 @@ class ParentDeviceService {
   }
 
   /// Parent removes/unpairs a device immediately.
-  /// Historical alerts and GPS records are preserved.
+  /// Clears parent ownership + child/SOS fields so the device disappears from
+  /// My Devices. Device registry row is wiped for reclaim; alerts/GPS history
+  /// stay in Firestore for admin audit (client cannot delete those collections).
   Future<void> requestRemoval({
     required String parentUid,
     required String deviceId,
@@ -1503,24 +1516,37 @@ class ParentDeviceService {
             .toString()
             .trim();
 
+    // Soft-mark then delete assignment so My Devices never lists it again.
     await _assignments.doc(assignmentId).set({
+      'parentUid': uid,
+      'deviceId': dId,
       'isActive': false,
       'registrationStatus': 'unpaired',
       'childName': FieldValue.delete(),
       'studentName': FieldValue.delete(),
+      'deviceName': FieldValue.delete(),
       'guardianName': FieldValue.delete(),
       'guardianMobileNumber': FieldValue.delete(),
       'secondaryGuardianMobileNumber': FieldValue.delete(),
       'primaryEmergencyMobile': FieldValue.delete(),
       'secondaryEmergencyMobile': FieldValue.delete(),
       'parentPhoneNumber': FieldValue.delete(),
+      'parentPhone': FieldValue.delete(),
+      'parentName': FieldValue.delete(),
+      'parentEmail': FieldValue.delete(),
       'guardianPhonesCsv': '',
+      'guardianPhones': FieldValue.delete(),
       'isEmergencyContactActive': false,
       'synchronizationStatus': 'OFFLINE',
       'unpairedAt': FieldValue.serverTimestamp(),
       'unpairedBy': actorUid,
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
+    try {
+      await _assignments.doc(assignmentId).delete();
+    } catch (e) {
+      debugPrint('assignment delete after unpair failed (kept unpaired): $e');
+    }
 
     if (legacyStudent.isNotEmpty) {
       final studentRef = _firestore.collection('users').doc(legacyStudent);
@@ -1534,27 +1560,45 @@ class ParentDeviceService {
       }
     }
 
+    // Wipe parent/child/SOS ownership so absorbDeviceQuery cannot revive the card.
     await _devices.doc(resolvedDocId).set({
       'studentUid': FieldValue.delete(),
       'studentName': FieldValue.delete(),
       'childName': FieldValue.delete(),
+      'deviceName': FieldValue.delete(),
       'parentUid': FieldValue.delete(),
+      'parentName': FieldValue.delete(),
+      'parentEmail': FieldValue.delete(),
+      'parentPhone': FieldValue.delete(),
       'parentPhoneNumber': FieldValue.delete(),
       'pairedByParentUid': FieldValue.delete(),
+      'registeredByParentUid': FieldValue.delete(),
       'guardianName': FieldValue.delete(),
       'guardianMobileNumber': FieldValue.delete(),
       'secondaryGuardianMobileNumber': FieldValue.delete(),
       'primaryEmergencyMobile': FieldValue.delete(),
       'secondaryEmergencyMobile': FieldValue.delete(),
       'guardianPhonesCsv': '',
+      'guardianPhones': FieldValue.delete(),
       'isEmergencyContactActive': false,
       'synchronizationStatus': 'OFFLINE',
       'registrationStatus': 'unpaired',
+      'isActive': false,
+      'latitude': FieldValue.delete(),
+      'longitude': FieldValue.delete(),
+      'coordinates': FieldValue.delete(),
+      'location': FieldValue.delete(),
+      'locationText': FieldValue.delete(),
+      'hasGpsFix': false,
+      'gpsFixStatus': 'unpaired',
+      'sosActive': false,
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
 
     await _requests.doc(assignmentId).set({
       'status': 'unpaired',
+      'parentUid': uid,
+      'deviceId': dId,
       'reviewedBy': actorUid,
       'reviewedAt': FieldValue.serverTimestamp(),
       'updatedAt': FieldValue.serverTimestamp(),
@@ -1567,7 +1611,8 @@ class ParentDeviceService {
       deviceId: dId,
       deviceDocId: resolvedDocId,
       details:
-          'Device unpaired (soft). Historical alerts and GPS records preserved.',
+          'Device unpaired and removed from parent account. '
+          'Ownership/SOS/child fields cleared; device no longer listed.',
       actorUid: actorUid,
     );
   }

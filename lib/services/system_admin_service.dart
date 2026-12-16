@@ -1,7 +1,9 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart';
 
 import '../utils/manila_time.dart';
+import 'reverse_geocode_service.dart';
 
 class BackupResult {
   final String backupId;
@@ -11,12 +13,17 @@ class BackupResult {
 }
 
 class SystemAdminService {
-  SystemAdminService({FirebaseFirestore? firestore, FirebaseAuth? auth})
-    : _firestore = firestore ?? FirebaseFirestore.instance,
-      _auth = auth ?? FirebaseAuth.instance;
+  SystemAdminService({
+    FirebaseFirestore? firestore,
+    FirebaseAuth? auth,
+    ReverseGeocodeService? reverseGeocode,
+  })  : _firestore = firestore ?? FirebaseFirestore.instance,
+        _auth = auth ?? FirebaseAuth.instance,
+        _reverseGeocode = reverseGeocode ?? ReverseGeocodeService();
 
   final FirebaseFirestore _firestore;
   final FirebaseAuth _auth;
+  final ReverseGeocodeService _reverseGeocode;
 
   /// Backend-side role gate for admin-only report modules (#15 E).
   Future<void> assertCallerIsAdmin() async {
@@ -70,16 +77,160 @@ class SystemAdminService {
 
     final parentRegisteredDevices = await _listParentRegisteredDevices();
 
+    final recentAlerts = <Map<String, dynamic>>[];
+    for (final doc in latestAlerts.docs) {
+      recentAlerts.add(
+        await _enrichAlertPlace(_serializeMap(doc.data())),
+      );
+    }
+
     return {
       'generatedAt': DateTime.now().toUtc().toIso8601String(),
       'counts': counts,
       'failedLoginSamples': failedLogins,
-      'recentAlerts': latestAlerts.docs
-          .map((doc) => _serializeMap(doc.data()))
-          .toList(),
+      'recentAlerts': recentAlerts,
       'parentRegisteredDeviceCount': parentRegisteredDevices.length,
       'parentRegisteredDevices': parentRegisteredDevices,
     };
+  }
+
+  /// Prefer place name for report Location cells; keep coords as secondary.
+  static String formatAlertLocation(Map<String, dynamic> alert) {
+    final place = (alert['placeLabel'] ?? alert['placeName'] ?? '')
+        .toString()
+        .trim();
+    final coords = (alert['coordinatesLabel'] ?? '').toString().trim();
+    if (place.isNotEmpty && coords.isNotEmpty && place != coords) {
+      return '$place\n$coords';
+    }
+    if (place.isNotEmpty) return place;
+    if (coords.isNotEmpty) return coords;
+    final raw = alert['location'];
+    if (raw == null) return '—';
+    if (raw is Map) {
+      final lat = raw['latitude'] ?? raw['lat'];
+      final lng = raw['longitude'] ?? raw['lng'];
+      if (lat != null && lng != null) {
+        return '${lat.toString()}, ${lng.toString()}';
+      }
+    }
+    final text = raw.toString().trim();
+    return text.isEmpty ? '—' : text;
+  }
+
+  Future<Map<String, dynamic>> _enrichAlertPlace(
+    Map<String, dynamic> alert,
+  ) async {
+    final extracted = _extractAlertLocation(alert);
+    final enriched = Map<String, dynamic>.from(alert);
+    if (extracted.coordinatesLabel != null) {
+      enriched['coordinatesLabel'] = extracted.coordinatesLabel;
+    }
+    if (extracted.nonGpsLabel != null) {
+      enriched['placeLabel'] = extracted.nonGpsLabel;
+      enriched['placeName'] = extracted.nonGpsLabel;
+      return enriched;
+    }
+    final point = extracted.point;
+    if (point == null) {
+      enriched['placeLabel'] =
+          (enriched['coordinatesLabel'] ?? formatAlertLocation(enriched))
+              .toString();
+      return enriched;
+    }
+    try {
+      final label = await _reverseGeocode.lookup(point);
+      if (label.isNotEmpty) {
+        enriched['placeLabel'] = label.fullLabel;
+        enriched['placeName'] =
+            label.placeName.isNotEmpty ? label.placeName : label.fullLabel;
+        enriched['placeArea'] = label.area;
+      } else {
+        enriched['placeLabel'] = enriched['coordinatesLabel'];
+      }
+    } catch (_) {
+      enriched['placeLabel'] = enriched['coordinatesLabel'];
+    }
+    return enriched;
+  }
+
+  /// Pull lat/lng or a non-GPS status string from a serialized alert map.
+  _AlertLocationExtract _extractAlertLocation(Map<String, dynamic> alert) {
+    final location = alert['location'];
+    final locationText = (alert['locationText'] ?? '').toString().trim();
+
+    double? lat = _asDouble(alert['latitude'] ?? alert['lat']);
+    double? lng = _asDouble(alert['longitude'] ?? alert['lng']);
+
+    if (location is Map) {
+      lat ??= _asDouble(location['latitude'] ?? location['lat']);
+      lng ??= _asDouble(location['longitude'] ?? location['lng']);
+    }
+
+    final textCandidates = <String>[
+      if (location is String) location.trim(),
+      if (locationText.isNotEmpty) locationText,
+    ];
+
+    for (final text in textCandidates) {
+      if (text.isEmpty) continue;
+      if (_looksLikeNonGpsLabel(text)) {
+        return _AlertLocationExtract(nonGpsLabel: text);
+      }
+      final parsed = _parseCoordinatePair(text);
+      if (parsed != null) {
+        lat ??= parsed.$1;
+        lng ??= parsed.$2;
+      }
+    }
+
+    if (lat != null && lng != null && lat.abs() <= 90 && lng.abs() <= 180) {
+      final coords =
+          '${lat.toStringAsFixed(6)}, ${lng.toStringAsFixed(6)}';
+      return _AlertLocationExtract(
+        point: LatLng(lat, lng),
+        coordinatesLabel: coords,
+      );
+    }
+
+    for (final text in textCandidates) {
+      if (text.trim().isNotEmpty) {
+        return _AlertLocationExtract(nonGpsLabel: text.trim());
+      }
+    }
+    return const _AlertLocationExtract();
+  }
+
+  static bool _looksLikeNonGpsLabel(String text) {
+    final lower = text.toLowerCase();
+    if (lower.contains('location removed') ||
+        lower.contains('false alarm') ||
+        lower.contains('alert cancelled') ||
+        lower == 'unknown' ||
+        lower == 'n/a' ||
+        lower == '—') {
+      return true;
+    }
+    // Coordinate strings must be geocoded — not treated as place labels.
+    return _parseCoordinatePair(text) == null;
+  }
+
+  static (double, double)? _parseCoordinatePair(String text) {
+    final match = RegExp(
+      r'^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$',
+    ).firstMatch(text.trim());
+    if (match == null) return null;
+    final lat = double.tryParse(match.group(1)!);
+    final lng = double.tryParse(match.group(2)!);
+    if (lat == null || lng == null) return null;
+    if (lat.abs() > 90 || lng.abs() > 180) return null;
+    return (lat, lng);
+  }
+
+  static double? _asDouble(dynamic value) {
+    if (value is num) return value.toDouble();
+    if (value is String) return double.tryParse(value.trim());
+    return null;
   }
 
   /// Devices registered / claimed by parent accounts (source of truth:
@@ -569,8 +720,10 @@ class SystemAdminService {
     } else {
       for (final alert in recentAlerts) {
         buffer.writeln(
-          '- ${alert['userName'] ?? alert['email'] ?? 'unknown'} | '
-          'status: ${alert['status'] ?? 'n/a'}',
+          '- ${alert['fullName'] ?? alert['userName'] ?? alert['email'] ?? 'unknown'} | '
+          'status: ${alert['status'] ?? 'n/a'} | '
+          'type: ${alert['type'] ?? 'n/a'} | '
+          'location: ${formatAlertLocation(alert).replaceAll('\n', ' · ')}',
         );
       }
     }
@@ -664,4 +817,16 @@ class SystemAdminService {
     }
     return value;
   }
+}
+
+class _AlertLocationExtract {
+  const _AlertLocationExtract({
+    this.point,
+    this.coordinatesLabel,
+    this.nonGpsLabel,
+  });
+
+  final LatLng? point;
+  final String? coordinatesLabel;
+  final String? nonGpsLabel;
 }

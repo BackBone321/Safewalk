@@ -334,11 +334,25 @@ class DevicePairingPayload {
   final String deviceId;
   final String raw;
 
+  /// Turns a bare number into the canonical firmware id.
+  /// `1` / `01` / `001` → `safewalk_device_001`
+  static String normalizeDeviceId(String input) {
+    final text = input.trim();
+    if (text.isEmpty) return text;
+    if (RegExp(r'^\d{1,6}$').hasMatch(text)) {
+      final n = int.parse(text);
+      if (n < 0) return text;
+      return 'safewalk_device_${n.toString().padLeft(3, '0')}';
+    }
+    return text;
+  }
+
   /// Accepts:
   /// - `SAFEWALK:DEVICE:<id>`
   /// - `SAFEWALK|DEVICE|<id>`
   /// - JSON `{"deviceId":"..."}` / `{"type":"safewalk_device","deviceId":"..."}`
-  /// - plain device id
+  /// - plain device id (`safewalk_device_001`)
+  /// - number only (`1`, `001`) → `safewalk_device_001`
   static DevicePairingPayload? parse(String raw) {
     final text = raw.trim();
     if (text.isEmpty) return null;
@@ -348,7 +362,10 @@ class DevicePairingPayload {
       caseSensitive: false,
     ).firstMatch(text);
     if (tagged != null) {
-      return DevicePairingPayload(deviceId: tagged.group(1)!.trim(), raw: text);
+      return DevicePairingPayload(
+        deviceId: normalizeDeviceId(tagged.group(1)!.trim()),
+        raw: text,
+      );
     }
 
     if (text.startsWith('{')) {
@@ -360,15 +377,26 @@ class DevicePairingPayload {
         ).firstMatch(text);
         if (idMatch != null) {
           return DevicePairingPayload(
-            deviceId: idMatch.group(1)!.trim(),
+            deviceId: normalizeDeviceId(idMatch.group(1)!.trim()),
             raw: text,
           );
         }
       } catch (_) {}
     }
 
+    // Number-only shortcut for Add Device (e.g. "2" → safewalk_device_002).
+    if (RegExp(r'^\d{1,6}$').hasMatch(text)) {
+      return DevicePairingPayload(
+        deviceId: normalizeDeviceId(text),
+        raw: text,
+      );
+    }
+
     if (RegExp(r'^[A-Za-z0-9_\-]{4,64}$').hasMatch(text)) {
-      return DevicePairingPayload(deviceId: text, raw: text);
+      return DevicePairingPayload(
+        deviceId: normalizeDeviceId(text),
+        raw: text,
+      );
     }
     return null;
   }

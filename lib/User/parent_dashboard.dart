@@ -43,6 +43,8 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
 
   final TextEditingController _profileNameCtrl = TextEditingController();
   final TextEditingController _profilePhoneCtrl = TextEditingController();
+  final TextEditingController _profileSecondaryPhoneCtrl =
+      TextEditingController();
   final TextEditingController _inviteStudentUidCtrl = TextEditingController();
   final TextEditingController _inviteStudentPhoneCtrl = TextEditingController();
   bool _isSendingInvite = false;
@@ -50,6 +52,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   String _parentName = 'Parent';
   String _parentEmail = '';
   String _parentPhone = '';
+  String _parentSecondaryPhone = '';
   String _parentUid = '';
   String _avatarMood = 'happy';
   List<_LinkedStudent> _linkedStudents = const [];
@@ -93,6 +96,8 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   /// Keeps the alert you just acknowledged at the top so DONE / NOT RESOLVED
   /// appear in the same place — no scroll chase.
   String _actionFocusAlertId = '';
+  /// Prevents re-applying the same device button cancel signal.
+  String _lastHandledDeviceCancelNonce = '';
 
   bool _alertsEnabled = true;
   bool _smsAlertsEnabled = true;
@@ -292,11 +297,32 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         (p.longitude - 120.9842).abs() < 0.005;
   }
 
+  bool _isDeviceCancelledFalseAlarm(Map<String, dynamic> data) {
+    final source =
+        (data['cancellationSource'] ?? '').toString().toUpperCase().trim();
+    return source == 'PHYSICAL_BUTTON_LONG_PRESS';
+  }
+
+  String _falseAlarmBannerLabel(Map<String, dynamic> data) {
+    if (_isDeviceCancelledFalseAlarm(data)) {
+      return 'FALSE ALARM — CANCELLED BY DEVICE';
+    }
+    return 'FALSE ALARM REPORTED (SAFE)';
+  }
+
+  String _falseAlarmBannerSnack(Map<String, dynamic> data) {
+    if (_isDeviceCancelledFalseAlarm(data)) {
+      final deviceId = (data['deviceId'] ?? '').toString().trim();
+      return 'Device'
+          '${deviceId.isEmpty ? '' : ' $deviceId'}'
+          ': SOS button held 3+ seconds — this alert was cancelled as a false alarm.';
+    }
+    return 'Student reported this alert as a false alarm (miss-clicked device).';
+  }
+
   LatLng? _extractAlertCoordinates(Map<String, dynamic> data) {
+    // App-reported false alarms clear coords; device long-press cancel preserves them.
     if (data['locationCleared'] == true ||
-        data['falseAlarm'] == true ||
-        (data['status'] ?? '').toString().toLowerCase() == 'false_alarm' ||
-        (data['status'] ?? '').toString().toLowerCase() == 'cancelled_false_trigger' ||
         (data['status'] ?? '').toString().toLowerCase() == 'resolved') {
       return null;
     }
@@ -993,6 +1019,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     _guardianAlertsNotifySub?.cancel();
     _profileNameCtrl.dispose();
     _profilePhoneCtrl.dispose();
+    _profileSecondaryPhoneCtrl.dispose();
     _inviteStudentUidCtrl.dispose();
     _inviteStudentPhoneCtrl.dispose();
     super.dispose();
@@ -1061,12 +1088,15 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           .get();
       final parentData = parentDoc.data() ?? <String, dynamic>{};
       final parentPhone = (parentData['phoneNumber'] ?? '').toString();
+      final secondaryPhone =
+          (parentData['secondaryPhoneNumber'] ?? '').toString();
       if (!mounted) return;
       setState(() {
         _parentUid = currentUser.uid;
         _parentName = (parentData['fullName'] ?? 'Parent').toString();
         _parentEmail = (parentData['email'] ?? '').toString();
         _parentPhone = parentPhone;
+        _parentSecondaryPhone = secondaryPhone;
         _avatarMood = (parentData['avatarMood'] ?? 'happy').toString();
         _alertsEnabled =
             (settingsDoc.data()?['alertsEnabled'] as bool?) ?? true;
@@ -1426,6 +1456,9 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
         deviceValid && _isApproximateLbsSource(deviceSource);
     final deviceIsParentPin =
         deviceValid && deviceSource == 'phone_gps_exact';
+    final deviceNoGpsFix = deviceSource == 'no_gps_fix' ||
+        deviceSource == 'awaiting_device_gps' ||
+        _normalizeLocationSource(deviceData?['gpsFixStatus']) == 'no_fix';
 
     final studentIsPhone = studentValid &&
         sharingEnabled &&
@@ -1434,6 +1467,18 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             studentSource == 'none');
     final studentIsFreshPhone =
         studentIsPhone && isFresh(studentUpdated);
+
+    // Device online but no satellite lock — keep last coords as standby pin.
+    // Do not treat lastSeen / old lastGpsUpdate as LIVE child GPS.
+    if (deviceNoGpsFix) {
+      return (
+        coords: deviceValid ? deviceCoords : null,
+        source: 'no_gps_fix',
+        updatedAt: null,
+        fromStudentPhone: false,
+        accuracyMeters: null,
+      );
+    }
 
     // Linked Safewalk tracker: device GNSS always wins when fresh — student
     // phone is a separate stream and must not hide a moving ESP32/NEO-6M fix.
@@ -1555,6 +1600,93 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     );
   }
 
+  /// Device 3s hold writes cancelEmergencyAlertId on devices/{id}.
+  /// Parent applies that to emergency_alerts/{id} so the ACTIVE card flips.
+  Future<void> _maybeApplyDeviceFalseAlarmCancel({
+    required Map<String, dynamic> deviceData,
+    required String deviceDocId,
+  }) async {
+    var alertId =
+        (deviceData['cancelEmergencyAlertId'] ?? '').toString().trim();
+    if (alertId.isEmpty) return;
+
+    final nonce = (deviceData['falseAlarmCancelNonce'] ??
+            deviceData['falseAlarmCancelAt'] ??
+            alertId)
+        .toString();
+    if (nonce.isNotEmpty && nonce == _lastHandledDeviceCancelNonce) return;
+    _lastHandledDeviceCancelNonce = nonce;
+
+    final deviceKey =
+        (deviceData['deviceId'] ?? deviceDocId).toString().trim();
+
+    try {
+      // Firmware may send "LATEST" when it lost the exact doc id.
+      if (alertId.toUpperCase() == 'LATEST') {
+        // Scan recent alerts (avoids composite-index requirement).
+        final recent = await _firestore
+            .collection('emergency_alerts')
+            .orderBy('timestamp', descending: true)
+            .limit(50)
+            .get();
+        alertId = '';
+        for (final doc in recent.docs) {
+          final data = doc.data();
+          final status =
+              (data['status'] ?? '').toString().toLowerCase().trim();
+          final docDevice = (data['deviceId'] ?? '').toString().trim();
+          if (status == 'active' && docDevice == deviceKey) {
+            alertId = doc.id;
+            break;
+          }
+        }
+        if (alertId.isEmpty) {
+          debugPrint(
+            '[ALERTS] No ACTIVE alert found to cancel for device $deviceKey',
+          );
+          await _firestore.collection('devices').doc(deviceDocId).set({
+            'cancelEmergencyAlertId': FieldValue.delete(),
+            'sosAlertActive': false,
+            'updatedAt': FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true));
+          return;
+        }
+      }
+
+      await _firestore.collection('emergency_alerts').doc(alertId).set({
+        'status': 'false_alarm',
+        'falseAlarm': true,
+        'cancellationSource': 'PHYSICAL_BUTTON_LONG_PRESS',
+        'cancellationReason':
+            'SOS button held ≥3s — ACTIVE alert cancelled as FALSE_ALARM',
+        'falseAlarmAt': FieldValue.serverTimestamp(),
+        'falseAlarmBy': deviceKey,
+        'message':
+            'SAFEWALK FALSE ALARM: Previous SOS cancelled by 3s button hold — no further emergency.',
+        'smsSubmissionStatus': 'cancelled_false_alarm_hold',
+      }, SetOptions(merge: true));
+
+      // Clear the one-shot cancel signal so we don't loop.
+      await _firestore.collection('devices').doc(deviceDocId).set({
+        'cancelEmergencyAlertId': FieldValue.delete(),
+        'sosAlertActive': false,
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+
+      if (!mounted) return;
+      _showActionSnack(
+        'Device cancelled SOS — alert marked FALSE ALARM.',
+      );
+      debugPrint(
+        '[ALERTS] Applied device FALSE_ALARM cancel for $alertId',
+      );
+    } catch (e) {
+      debugPrint('[ALERTS] Device FALSE_ALARM cancel failed: $e');
+      // Allow retry on next snapshot.
+      _lastHandledDeviceCancelNonce = '';
+    }
+  }
+
   void _applyResolvedChildAndDeviceState({
     required String childUid,
     required Map<String, dynamic> childData,
@@ -1565,6 +1697,17 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     final childName = (childData['fullName'] ?? 'Student').toString();
     final childPhone = (childData['phoneNumber'] ?? '').toString();
     final childDeviceId = (childData['linkedDeviceId'] ?? '').toString().trim();
+
+    if (deviceData != null &&
+        deviceDocId != null &&
+        deviceDocId.trim().isNotEmpty) {
+      unawaited(
+        _maybeApplyDeviceFalseAlarmCancel(
+          deviceData: deviceData,
+          deviceDocId: deviceDocId.trim(),
+        ),
+      );
+    }
 
     final resolved = _resolveBestChildLocation(
       childData: childData,
@@ -2111,6 +2254,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
   Future<void> _saveProfile(
     String fullName,
     String phoneNumber,
+    String secondaryPhoneNumber,
     String avatarMood,
   ) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
@@ -2119,20 +2263,41 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
       return;
     }
     if (!GuardianPhone.isValid(phoneNumber)) {
-      _showActionSnack('Enter a valid phone number.', isError: true);
+      _showActionSnack('Enter a valid primary phone number.', isError: true);
+      return;
+    }
+    final secondaryRaw = secondaryPhoneNumber.trim();
+    if (secondaryRaw.isNotEmpty && !GuardianPhone.isValid(secondaryRaw)) {
+      _showActionSnack(
+        'Enter a valid secondary phone number, or leave it blank.',
+        isError: true,
+      );
       return;
     }
     try {
       final normalized = GuardianPhone.normalize(phoneNumber.trim());
+      final normalizedSecondary = secondaryRaw.isEmpty
+          ? ''
+          : GuardianPhone.normalize(secondaryRaw);
+      if (normalizedSecondary.isNotEmpty &&
+          normalizedSecondary == normalized) {
+        _showActionSnack(
+          'Secondary phone must differ from the primary number.',
+          isError: true,
+        );
+        return;
+      }
       await _firestore.collection('users').doc(uid).set({
         'fullName': fullName.trim(),
         'phoneNumber': normalized,
+        'secondaryPhoneNumber': normalizedSecondary,
         'avatarMood': avatarMood,
       }, SetOptions(merge: true));
       if (!mounted) return;
       setState(() {
         _parentName = fullName.trim();
         _parentPhone = normalized;
+        _parentSecondaryPhone = normalizedSecondary;
         _avatarMood = avatarMood;
       });
       _showActionSnack('Profile updated.');
@@ -3010,7 +3175,9 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                               BorderRadius.circular(8),
                                           onTap: () {
                                             _showActionSnack(
-                                              "Student reported this alert as a false alarm (miss-clicked device).",
+                                              _falseAlarmBannerSnack(
+                                                docs[i].data(),
+                                              ),
                                             );
                                           },
                                           child: Container(
@@ -3036,14 +3203,19 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                                   color: Color(0xFFB45309),
                                                 ),
                                                 const SizedBox(width: 6),
-                                                Text(
-                                                  'FALSE ALARM REPORTED (SAFE)',
-                                                  style: TextStyle(
-                                                    fontFamily: _bf,
-                                                    color: const Color(0xFFB45309),
-                                                    letterSpacing: 2,
-                                                    fontSize: 10,
-                                                    fontWeight: FontWeight.w600,
+                                                Flexible(
+                                                  child: Text(
+                                                    _falseAlarmBannerLabel(
+                                                      docs[i].data(),
+                                                    ),
+                                                    textAlign: TextAlign.center,
+                                                    style: TextStyle(
+                                                      fontFamily: _bf,
+                                                      color: const Color(0xFFB45309),
+                                                      letterSpacing: 1.5,
+                                                      fontSize: 10,
+                                                      fontWeight: FontWeight.w600,
+                                                    ),
                                                   ),
                                                 ),
                                               ],
@@ -3132,6 +3304,10 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
     _profilePhoneCtrl
       ..text = _parentPhone
       ..selection = TextSelection.collapsed(offset: _parentPhone.length);
+    _profileSecondaryPhoneCtrl
+      ..text = _parentSecondaryPhone
+      ..selection =
+          TextSelection.collapsed(offset: _parentSecondaryPhone.length);
 
     try {
       await showModalBottomSheet<void>(
@@ -3329,16 +3505,24 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                               const SizedBox(height: 20),
 
                               _DashLuxuryField(
-                                label: 'FULL NAME',
+                                label: 'GUARDIAN / PARENT NAME',
                                 hint: 'Enter your full name',
                                 controller: _profileNameCtrl,
                               ),
                               const SizedBox(height: 20),
 
                               _DashLuxuryField(
-                                label: 'PHONE NUMBER',
+                                label: 'PRIMARY MOBILE (SOS SMS)',
                                 hint: 'e.g. 09XXXXXXXXX',
                                 controller: _profilePhoneCtrl,
+                                keyboardType: TextInputType.phone,
+                              ),
+                              const SizedBox(height: 20),
+
+                              _DashLuxuryField(
+                                label: 'SECONDARY MOBILE (OPTIONAL SOS)',
+                                hint: 'Optional · 09XXXXXXXXX',
+                                controller: _profileSecondaryPhoneCtrl,
                                 keyboardType: TextInputType.phone,
                               ),
                               const SizedBox(height: 32),
@@ -3356,6 +3540,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                             await _saveProfile(
                                               _profileNameCtrl.text,
                                               _profilePhoneCtrl.text,
+                                              _profileSecondaryPhoneCtrl.text,
                                               localMood,
                                             );
                                             if (sheetCtx.mounted) {
@@ -3602,6 +3787,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
           : _parentUid,
       parentName: _parentName,
       parentPhone: _parentPhone,
+      parentSecondaryPhone: _parentSecondaryPhone,
       parentEmail: _parentEmail,
       linkedStudents: _linkedStudents
           .map(
@@ -3960,7 +4146,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                           borderRadius: BorderRadius.circular(8),
                           onTap: () {
                             _showActionSnack(
-                              "Student reported this alert as a false alarm (miss-clicked device).",
+                              _falseAlarmBannerSnack(docs[i].data()),
                             );
                           },
                           child: Container(
@@ -3982,14 +4168,17 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
                                   color: Color(0xFFB45309),
                                 ),
                                 const SizedBox(width: 6),
-                                Text(
-                                  'FALSE ALARM REPORTED (SAFE)',
-                                  style: TextStyle(
-                                    fontFamily: _bf,
-                                    color: const Color(0xFFB45309),
-                                    letterSpacing: 2,
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w600,
+                                Flexible(
+                                  child: Text(
+                                    _falseAlarmBannerLabel(docs[i].data()),
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontFamily: _bf,
+                                      color: const Color(0xFFB45309),
+                                      letterSpacing: 1.5,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w600,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -4550,8 +4739,13 @@ class _ParentDashboardPageState extends State<ParentDashboardPage> {
             ),
             const SizedBox(height: 8),
             _buildDashboardRow(
-              'Phone',
+              'Primary phone',
               _parentPhone.isEmpty ? '-' : _parentPhone,
+            ),
+            const SizedBox(height: 8),
+            _buildDashboardRow(
+              'Secondary phone',
+              _parentSecondaryPhone.isEmpty ? '-' : _parentSecondaryPhone,
             ),
             const SizedBox(height: 8),
             _buildDashboardRow(

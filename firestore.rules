@@ -87,7 +87,29 @@ service cloud.firestore {
           'configSyncedVersion',
           'appliedConfigurationVersion',
           'appliedAt',
-          'deviceId'
+          'deviceId',
+          // 3s button hold → parent flips ACTIVE alert to false_alarm
+          'cancelEmergencyAlertId',
+          'activeEmergencyAlertId',
+          'sosAlertActive',
+          'falseAlarmCancelAt',
+          'falseAlarmCancelNonce'
+        ]);
+    }
+
+    // Firmware may PATCH an existing SOS alert to false_alarm (same card).
+    // Cannot change deviceId / parentUid / ownership fields.
+    function firmwareFalseAlarmCancelKeysOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly([
+          'status',
+          'falseAlarm',
+          'cancellationSource',
+          'cancellationReason',
+          'falseAlarmAt',
+          'falseAlarmBy',
+          'message',
+          'smsSubmissionStatus'
         ]);
     }
 
@@ -112,9 +134,13 @@ service cloud.firestore {
         || (signedIn()
             && resource.data.parentUid == uid()
             && request.resource.data.deviceId == resource.data.deviceId)
-        // Soft-unpair: clear parentUid while preserving history.
+        // Unpair/clear ownership when parent still owns via legacy stamps.
         || (signedIn()
-            && resource.data.parentUid == uid()
+            && (
+              resource.data.parentUid == uid()
+              || resource.data.registeredByParentUid == uid()
+              || resource.data.pairedByParentUid == uid()
+            )
             && request.resource.data.deviceId == resource.data.deviceId)
         // Firmware telemetry / live GPS only — cannot change ownership or SOS contacts.
         || (isUnauthDeviceFirmware()
@@ -158,7 +184,9 @@ service cloud.firestore {
       // Reads must work for conflict checks + own device list + admin monitor.
       allow read: if signedIn();
       allow create, update: if isAdmin() || ownsParentUid();
-      allow delete: if false;
+      // Parent may delete their own assignment after unpair.
+      allow delete: if isAdmin()
+        || (signedIn() && resource.data.parentUid == uid());
     }
 
     match /device_registration_requests/{id} {
@@ -192,7 +220,16 @@ service cloud.firestore {
             && request.resource.data.deviceId is string
             && request.resource.data.deviceId.size() > 3
             && request.resource.data.type is string);
-      allow update: if signedIn();
+      // Signed-in apps (parent/student) may update freely.
+      // Unauth firmware may only convert its own alert → false_alarm (3s hold).
+      allow update: if signedIn()
+        || (isUnauthDeviceFirmware()
+            && resource.data.deviceId is string
+            && request.resource.data.deviceId == resource.data.deviceId
+            && firmwareFalseAlarmCancelKeysOnly()
+            && request.resource.data.status == 'false_alarm'
+            && request.resource.data.falseAlarm == true
+            && request.resource.data.cancellationSource == 'PHYSICAL_BUTTON_LONG_PRESS');
       allow delete: if false;
     }
 

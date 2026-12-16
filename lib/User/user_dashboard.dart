@@ -13,6 +13,7 @@ import 'package:google_maps_flutter/google_maps_flutter.dart';
 import '../auth/auth_service.dart';
 import '../login_dashboard/login_page.dart';
 import '../models/guardian_contact.dart';
+import '../models/managed_device.dart';
 import '../services/guardian_service.dart';
 import '../utils/google_maps_web_guard.dart';
 import 'guardian_contacts_panel.dart';
@@ -2809,7 +2810,7 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
                     TextField(
                       controller: deviceIdCtrl,
                       decoration: const InputDecoration(
-                        labelText: 'Device ID (e.g., safewalk_device_001)',
+                        labelText: 'Device number / ID (e.g. 001)',
                         labelStyle: TextStyle(
                           fontFamily: _bf,
                           color: AppColors.green,
@@ -2848,7 +2849,9 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
                       onPressed: saving
                           ? null
                           : () async {
-                              final dId = deviceIdCtrl.text.trim();
+                              final dId = DevicePairingPayload.normalizeDeviceId(
+                                deviceIdCtrl.text.trim(),
+                              );
                               final dName = deviceNameCtrl.text.trim();
                               if (dId.isEmpty || dName.isEmpty) {
                                 ScaffoldMessenger.of(context).showSnackBar(

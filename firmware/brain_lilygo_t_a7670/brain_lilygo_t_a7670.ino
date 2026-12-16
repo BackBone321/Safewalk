@@ -122,8 +122,15 @@ static int8_t gnssInfoCmdSupport = 0;  // 0=unknown, 1=CGNSSINFO, 2=CGPSINFO, -1
 // TinyGSM instance (used for GPRS connection only)
 TinyGsm modem(modemSerial);
 
-// SOS buttons. serviceSosButtons() latches one press; loop() sends the alert.
+// SOS button: short release → SOS; hold ≥3s while ACTIVE → convert that alert to false_alarm.
 static bool sosPressPending = false;
+static bool falseAlarmCancelPending = false;
+static bool sosCancelRequested = false;         // hold completed during busy SOS — apply after upload
+static bool sosSessionActive = false;           // ACTIVE until long-press cancel
+static bool pendingFalseAlarmSync = false;      // retry Firestore PATCH when offline
+static String activeAlertDocId = "";            // emergency_alerts/{id} to PATCH
+static const unsigned long SOS_FALSE_ALARM_HOLD_MS = 3000;
+static const unsigned long SOS_BUTTON_DEBOUNCE_MS = 50;
 
 // Duplicate-alert prevention: one confirmed HELP → one emergency dispatch.
 // Stay locked until cooldown + sustained quiet + quiet→speech edge for a NEW HELP.
@@ -226,6 +233,10 @@ bool applySosConfigAtomic(long remoteVer, const String& primary,
                           bool forceApply);
 void loadSosCacheFromNvs();
 void saveSosCacheToNvs();
+void saveActiveAlertToNvs();
+void clearActiveAlertFromNvs();
+void restoreActiveAlertFromNvs();
+bool signalDeviceFalseAlarmCancel(const String& docId);
 bool getGPSLocation(double& lat, double& lon);
 bool isValidLatLon(double lat, double lon);
 long parseJsonIntegerField(const String& json, const String& fieldName);
@@ -236,7 +247,8 @@ unsigned long lbsFixAgeMs();
 bool storeSatelliteFix(double lat, double lon, const char* via);
 String getField(const String& data, char separator, int index);
 bool setupNetwork();
-bool triggerFirebaseAlert(double lat, double lon, const String& triggerType = "sos");
+bool triggerFirebaseAlert(double lat, double lon, const String& triggerType = "sos",
+                          const String& statusOverride = "active");
 bool setupSMS();
 bool ensureCellularRegisteredForSms(unsigned long timeoutMs = 45000UL);
 bool ensureSmscConfigured();
@@ -257,7 +269,8 @@ void handleIncomingSMS(int smsIndex);
 void flushModemBuffer();
 bool fetchDeviceConfig(bool forceApply = false);
 bool autoRegisterDeviceInFirestore();
-bool ensureAppNetwork();
+bool ensureAppNetwork(bool forceReopen = false);
+bool recoverAppNetworkForHttps(int httpCodeHint = -1);
 bool ensureModemResponsive(const char* reason);
 bool ensureSimReadyForSms();
 void ensureGnssPoweredForSos();
@@ -274,6 +287,8 @@ void recoverMicrophoneListening();
 bool checkVoiceHelpTrigger();
 void serviceSosButtons();
 void triggerEmergencyAlertProcess(const String& triggerSource);
+bool patchFalseAlarmToFirestore(const String& docId);
+void cancelActiveSosAsFalseAlarm(const char* source);
 
 // I2S <-> modem pin arbitration (GPIO25 DTR / GPIO33 RI shared with mic).
 static volatile bool modemOwnsSharedPins = false;
@@ -400,22 +415,23 @@ void setup() {
   Serial.println();
 }
 
-// One alert per press of GPIO 14. The pin must be released before the next press counts.
+// GPIO14: decide short vs long on hold/release — never SOS on initial press.
+// Short release (<3s) → SOS once. Hold ≥3s while ACTIVE/busy → convert that alert to false_alarm.
+// Must stay callable during GPS/SMS/HTTP waits so cancel is not missed.
 void serviceSosButtons() {
   static int lastRaw = HIGH;
   static unsigned long changeMs = 0;
   static bool pressed = false;
-  static bool armed = false;
+  static bool actionLatched = false;   // one action per physical press
+  static bool longPressLatched = false;
+  static unsigned long pressStartMs = 0;
   static bool inited = false;
-
-  if (sosPressPending) return;
 
   unsigned long now = millis();
   if (!inited) {
     lastRaw = digitalRead(BUTTON_PIN);
     changeMs = now;
     pressed = (lastRaw == LOW);
-    armed = !pressed;
     inited = true;
   }
 
@@ -424,24 +440,60 @@ void serviceSosButtons() {
     lastRaw = raw;
     changeMs = now;
   }
-  if ((now - changeMs) < 80) return;
+  if ((now - changeMs) < SOS_BUTTON_DEBOUNCE_MS) return;
 
   if (raw == LOW) {
-    if (!pressed && armed) {
+    if (!pressed) {
       pressed = true;
-      armed = false;
-      sosPressPending = true;
-      lastVoiceKeyword = "SOS BUTTON";
-      Serial.println("\n[BUTTON] Pressed once. Sending location and SMS.");
-      return;
+      actionLatched = false;
+      longPressLatched = false;
+      pressStartMs = now;
+      Serial.println(
+          "\n[BUTTON] Pressed — short = SOS, hold ≥3s while ACTIVE = false alarm.");
+    } else if (!actionLatched && !longPressLatched &&
+               (now - pressStartMs) >= SOS_FALSE_ALARM_HOLD_MS) {
+      longPressLatched = true;
+      actionLatched = true;
+      // Recover alert id from NVS if RAM session was lost (reboot / late hold).
+      restoreActiveAlertFromNvs();
+      // Always latch cancel — if id unknown, parent cancels latest ACTIVE for device.
+      if (activeAlertDocId.length() == 0) {
+        activeAlertDocId = "LATEST";
+      }
+      sosSessionActive = true;
+      sosCancelRequested = true;
+      falseAlarmCancelPending = true;
+      Serial.printf(
+          "[BUTTON] Held 3s — FALSE_ALARM cancel latched for id=%s\n",
+          activeAlertDocId.c_str());
     }
-    pressed = true;
   } else {
     if (pressed) {
-      Serial.println("[BUTTON] Released. Press again for one new alert.");
+      const unsigned long heldMs = now - pressStartMs;
+      if (!actionLatched && !longPressLatched &&
+          heldMs < SOS_FALSE_ALARM_HOLD_MS &&
+          !emergencyAlertBusy && !sosPressPending) {
+        if (sosSessionActive) {
+          actionLatched = true;
+          Serial.println(
+              "[BUTTON] Short press ignored — SOS already ACTIVE (hold 3s to cancel).");
+        } else {
+          actionLatched = true;
+          sosPressPending = true;
+          lastVoiceKeyword = "SOS BUTTON";
+          Serial.printf("[BUTTON] Released after %lums — SOS trigger.\n", heldMs);
+        }
+      } else if (longPressLatched) {
+        Serial.println("[BUTTON] Released after FALSE_ALARM hold.");
+      } else if (emergencyAlertBusy) {
+        Serial.println("[BUTTON] Released during SOS processing.");
+      } else {
+        Serial.println("[BUTTON] Released.");
+      }
     }
     pressed = false;
-    armed = true;
+    actionLatched = false;
+    longPressLatched = false;
   }
 }
 
@@ -449,6 +501,12 @@ void loop() {
   // Button is sampled here and again inside the voice check.
   // Physical SOS stays independent of the voice one-shot latch.
   serviceSosButtons();
+  if ((falseAlarmCancelPending || sosCancelRequested) && !emergencyAlertBusy) {
+    falseAlarmCancelPending = false;
+    sosCancelRequested = false;
+    cancelActiveSosAsFalseAlarm("PHYSICAL_BUTTON_LONG_PRESS");
+    return;
+  }
   if (sosPressPending) {
     sosPressPending = false;
     triggerEmergencyAlertProcess("sos");
@@ -508,6 +566,31 @@ void loop() {
   }
 
   serviceSosButtons();
+  if ((falseAlarmCancelPending || sosCancelRequested) && !emergencyAlertBusy) {
+    falseAlarmCancelPending = false;
+    sosCancelRequested = false;
+    cancelActiveSosAsFalseAlarm("PHYSICAL_BUTTON_LONG_PRESS");
+    return;
+  }
+  if (pendingFalseAlarmSync && !emergencyAlertBusy) {
+    static unsigned long lastFaRetryMs = 0;
+    if (millis() - lastFaRetryMs > 15000UL) {
+      lastFaRetryMs = millis();
+      restoreActiveAlertFromNvs();
+      if (activeAlertDocId.length() > 0) {
+        bool signaled = signalDeviceFalseAlarmCancel(activeAlertDocId);
+        bool patched = patchFalseAlarmToFirestore(activeAlertDocId);
+        if (signaled || patched) {
+          pendingFalseAlarmSync = false;
+          sosSessionActive = false;
+          clearActiveAlertFromNvs();
+          Serial.printf("[SOS] Pending FALSE_ALARM sync OK id=%s\n",
+                        activeAlertDocId.c_str());
+          activeAlertDocId = "";
+        }
+      }
+    }
+  }
   if (sosPressPending) {
     sosPressPending = false;
     triggerEmergencyAlertProcess("sos");
@@ -787,7 +870,7 @@ void ensureGnssPoweredForSos() {
   gnssPowerReady = true;
 }
 
-bool ensureAppNetwork() {
+bool ensureAppNetwork(bool forceReopen) {
   String response;
   if (!ensureModemResponsive("before packet data")) {
     return false;
@@ -817,19 +900,28 @@ bool ensureAppNetwork() {
     return false;
   }
 
-  // Already active?
-  sendATCommand("AT+CNACT?", response, 2000);
-  if (response.indexOf(",1") != -1 || response.indexOf("\"") != -1) {
-    // Active context often shows +CNACT: 1,1,"x.x.x.x"
-    if (response.indexOf("0.0.0.0") == -1 && response.indexOf(",1") != -1) {
-      Serial.println("[NETWORK] App network already active (CNACT).");
+  if (forceReopen) {
+    Serial.println("[NETWORK] Forcing PDP reopen (HTTP/TLS recover)...");
+    sendATCommand("AT+HTTPTERM", response, 2000);
+    delay(150);
+    sendATCommand("AT+CNACT=1,0", response, 5000);
+    sendATCommand("AT+NETCLOSE", response, 5000);
+    delay(700);
+  } else {
+    // Already active with a real IP?
+    sendATCommand("AT+CNACT?", response, 2000);
+    if (response.indexOf(",1") != -1 || response.indexOf("\"") != -1) {
+      // Active context often shows +CNACT: 1,1,"x.x.x.x"
+      if (response.indexOf("0.0.0.0") == -1 && response.indexOf(",1") != -1) {
+        Serial.println("[NETWORK] App network already active (CNACT).");
+        return true;
+      }
+    }
+    sendATCommand("AT+NETOPEN?", response, 2000);
+    if (response.indexOf("+NETOPEN: 1") != -1 || response.indexOf(",1") != -1) {
+      Serial.println("[NETWORK] App network already active (NETOPEN).");
       return true;
     }
-  }
-  sendATCommand("AT+NETOPEN?", response, 2000);
-  if (response.indexOf("+NETOPEN: 1") != -1 || response.indexOf(",1") != -1) {
-    Serial.println("[NETWORK] App network already active (NETOPEN).");
-    return true;
   }
 
   String setAPNCommand = "AT+CGDCONT=1,\"IP\",\"" + activeAPN + "\"";
@@ -852,6 +944,21 @@ bool ensureAppNetwork() {
 
   Serial.println("[NETWORK] Failed to activate packet data for HTTP.");
   return false;
+}
+
+// Tear down HTTP + PDP after SIMCom HTTPS failures (715 network/SSL is common).
+bool recoverAppNetworkForHttps(int httpCodeHint) {
+  Serial.printf("[NETWORK] HTTPS recover after HTTP code=%d\n", httpCodeHint);
+  String response;
+  flushModemBuffer();
+  sendATCommand("AT+HTTPTERM", response, 2000);
+  delay(200);
+  // Prefer TLS1.2 on recover — some A7670 builds stall on sslversion=4 after 715.
+  sendATCommand("AT+CSSLCFG=\"sslversion\",0,3", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"authmode\",0,0", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"ignorelocaltime\",0,1", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"enableSNI\",0,1", response, 2000);
+  return ensureAppNetwork(true);
 }
 
 // Initialise board power rails and boot up module
@@ -1451,11 +1558,18 @@ void loadSosCacheFromNvs() {
   dynamicGuardianPhonesCsv = sosPrefs.getString("csv", "");
   dynamicParentUid = sosPrefs.getString("parentUid", "");
   dynamicConfigVersion = sosPrefs.getLong("cfgVer", 0);
+  activeAlertDocId = sosPrefs.getString("alertId", "");
+  sosSessionActive =
+      sosPrefs.getBool("alertOn", false) && activeAlertDocId.length() > 0;
   sosPrefs.end();
   Serial.printf("[CONFIG] NVS SOS cache: primary=%s csv=%s v=%ld\n",
                 dynamicParentPhone.length() ? maskPhoneForLog(dynamicParentPhone).c_str() : "(empty)",
                 dynamicGuardianPhonesCsv.length() ? "(set)" : "(empty)",
                 dynamicConfigVersion);
+  if (sosSessionActive) {
+    Serial.printf("[CONFIG] Restored ACTIVE alert id=%s (hold 3s = false alarm)\n",
+                  activeAlertDocId.c_str());
+  }
 }
 
 void saveSosCacheToNvs() {
@@ -1469,6 +1583,100 @@ void saveSosCacheToNvs() {
   sosPrefs.putLong("cfgVer", dynamicConfigVersion);
   sosPrefs.end();
   Serial.println("[CONFIG] SOS recipients saved to NVS for offline button SOS.");
+}
+
+void saveActiveAlertToNvs() {
+  if (activeAlertDocId.length() == 0) return;
+  if (!sosPrefs.begin("sos", false)) return;
+  sosPrefs.putString("alertId", activeAlertDocId);
+  sosPrefs.putBool("alertOn", true);
+  sosPrefs.end();
+  Serial.printf("[NVS] Saved ACTIVE alert id=%s\n", activeAlertDocId.c_str());
+}
+
+void clearActiveAlertFromNvs() {
+  if (!sosPrefs.begin("sos", false)) return;
+  sosPrefs.putString("alertId", "");
+  sosPrefs.putBool("alertOn", false);
+  sosPrefs.end();
+}
+
+void restoreActiveAlertFromNvs() {
+  if (activeAlertDocId.length() > 0 && sosSessionActive) return;
+  if (!sosPrefs.begin("sos", true)) return;
+  String id = sosPrefs.getString("alertId", "");
+  bool on = sosPrefs.getBool("alertOn", false);
+  sosPrefs.end();
+  if (on && id.length() > 0) {
+    activeAlertDocId = id;
+    sosSessionActive = true;
+    Serial.printf("[NVS] Restored ACTIVE alert id=%s for cancel\n",
+                  activeAlertDocId.c_str());
+  }
+}
+
+// Parent app listens to devices/{id} — more reliable than emergency_alerts PATCH alone.
+bool signalDeviceFalseAlarmCancel(const String& docId) {
+  if (docId.length() == 0) return false;
+  Serial.printf("[FIREBASE] Signaling cancel on devices/%s alertId=%s\n",
+                DEVICE_ID, docId.c_str());
+  String response;
+  flushModemBuffer();
+  if (!ensureAppNetwork()) {
+    Serial.println("[FIREBASE] No packet data for device cancel signal.");
+  }
+
+  String rfcTimestamp = getNetworkTimeRFC3339();
+  String jsonBody = "{\"fields\":{";
+  jsonBody += "\"cancelEmergencyAlertId\":{\"stringValue\":\"" + docId + "\"},";
+  jsonBody += "\"activeEmergencyAlertId\":{\"stringValue\":\"" + docId + "\"},";
+  jsonBody += "\"sosAlertActive\":{\"booleanValue\":false},";
+  jsonBody += "\"falseAlarmCancelAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
+  jsonBody += "\"falseAlarmCancelNonce\":{\"integerValue\":\"" + String(millis()) + "\"},";
+  jsonBody += "\"updatedAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"}";
+  jsonBody += "}}";
+
+  String url = "https://firestore.googleapis.com/v1/projects/";
+  url += FIREBASE_PROJECT_ID;
+  url += "/databases/%28default%29/documents/devices/";
+  url += DEVICE_ID;
+  url += "?updateMask.fieldPaths=cancelEmergencyAlertId";
+  url += "&updateMask.fieldPaths=activeEmergencyAlertId";
+  url += "&updateMask.fieldPaths=sosAlertActive";
+  url += "&updateMask.fieldPaths=falseAlarmCancelAt";
+  url += "&updateMask.fieldPaths=falseAlarmCancelNonce";
+  url += "&updateMask.fieldPaths=updatedAt&key=";
+  url += FIREBASE_API_KEY;
+
+  sendATCommand("AT+HTTPTERM", response, 2000);
+  delay(200);
+  sendATCommand("AT+CSSLCFG=\"authmode\",0,0", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"sslversion\",0,4", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"ignorelocaltime\",0,1", response, 2000);
+  sendATCommand("AT+CSSLCFG=\"enableSNI\",0,1", response, 2000);
+  if (!sendATCommand("AT+HTTPINIT", response, 4000)) return false;
+  sendATCommand("AT+HTTPSSL=1", response, 2000);
+  if (!sendATCommand("AT+HTTPPARA=\"CID\",1", response, 2000)) {
+    sendATCommand("AT+HTTPPARA=\"CID\",0", response, 2000);
+  }
+  sendATCommand("AT+HTTPPARA=\"SSLCFG\",0", response, 2000);
+  sendATCommand("AT+HTTPPARA=\"URL\",\"" + url + "\"", response, 2000);
+  sendATCommand("AT+HTTPPARA=\"CONTENT\",\"application/json\"", response, 2000);
+  modemSerial.println("AT+HTTPDATA=" + String(jsonBody.length()) + ",10000");
+  delay(200);
+  modemSerial.print(jsonBody);
+  delay(400);
+  modemSerial.println("AT+HTTPACTION=5");
+  int httpCode = -1;
+  int dataLen = 0;
+  bool got = waitHttpActionResult(5, httpCode, dataLen, 25000UL);
+  sendATCommand("AT+HTTPTERM", response, 2000);
+  if (!got || (httpCode != 200 && httpCode != 201)) {
+    Serial.printf("[FIREBASE] Device cancel signal failed (code=%d)\n", httpCode);
+    return false;
+  }
+  Serial.println("[FIREBASE] Device cancel signal OK — parent app can apply FALSE_ALARM.");
+  return true;
 }
 
 bool syncDeviceHeartbeatToFirestore() {
@@ -1527,6 +1735,8 @@ bool waitHttpActionResult(int expectedMethod, int& httpCode, int& dataLen,
   String atResp = "";
   unsigned long start = millis();
   while (millis() - start < timeoutMs) {
+    // Keep sampling SOS button so a 3s hold during HTTP can latch cancel.
+    serviceSosButtons();
     while (modemSerial.available()) {
       atResp += (char)modemSerial.read();
     }
@@ -1902,6 +2112,11 @@ bool getGPSLocation(double& lat, double& lon) {
   unsigned long waitStart = millis();
   bool gotFresh = false;
   while (millis() - waitStart < GPS_SOS_FIX_WAIT_MS) {
+    serviceSosButtons();  // allow FALSE_ALARM hold during GPS wait
+    if (sosCancelRequested) {
+      Serial.println("[GPS] Aborting fix wait — FALSE_ALARM cancel latched.");
+      break;
+    }
     processGPSStream();
     processModemNmeaStream();
     if (globalHasGPSFix && isValidLatLon(globalCurrentLat, globalCurrentLon) &&
@@ -2080,7 +2295,8 @@ bool setupNetwork() {
 
 // Sends the SOS alert metadata directly to Firestore via HTTPS REST API
 // Uses the SIMCom A7670 native AT+HTTP stack (correct command set for this modem)
-bool triggerFirebaseAlert(double lat, double lon, const String& triggerType) {
+bool triggerFirebaseAlert(double lat, double lon, const String& triggerType,
+                          const String& statusOverride) {
   // Emergency path: avoid an extra HTTPS GET when linking is already cached.
   // A second fetch after SMS often leaves the A7670 HTTP stack stuck so the
   // alert POST never reaches Firestore (SMS works, app map/notification do not).
@@ -2096,14 +2312,26 @@ bool triggerFirebaseAlert(double lat, double lon, const String& triggerType) {
   // Safety flush — clear any leftover UART bytes before starting HTTP commands
   flushModemBuffer();
   ensureModemResponsive("before Firebase alert");
-  ensureAppNetwork();
+  if (!ensureAppNetwork()) {
+    Serial.println("[FIREBASE] Packet data unavailable — will still attempt HTTPS with recover.");
+  }
 
   // Get timestamp from cellular network
   String rfcTimestamp = getNetworkTimeRFC3339();
 
-  String alertMsg = (triggerType == "voice_help") ? 
-                    ("EMERGENCY: Your child is in danger! Voice distress '" + lastVoiceKeyword + "' detected by microphone.") : 
-                    "EMERGENCY: Your child is in danger! SOS tactile button pressed.";
+  const bool asFalseAlarm =
+      (statusOverride == "false_alarm" || statusOverride == "FALSE_ALARM");
+  String alertMsg;
+  if (asFalseAlarm || triggerType == "button_false_alarm") {
+    alertMsg =
+        "SAFEWALK FALSE ALARM: SOS button held 3+ seconds — no emergency SMS sent.";
+  } else if (triggerType == "voice_help") {
+    alertMsg = "EMERGENCY: Your child is in danger! Voice distress '" +
+               lastVoiceKeyword + "' detected by microphone.";
+  } else {
+    alertMsg =
+        "EMERGENCY: Your child is in danger! SOS tactile button pressed.";
+  }
 
   // Prefer live args, then already-cached device location — never invent coords.
   double alertLat = lat;
@@ -2153,10 +2381,18 @@ bool triggerFirebaseAlert(double lat, double lon, const String& triggerType) {
   if (dynamicGuardianPhonesCsv.length() > 0) {
     jsonBody += "\"guardianPhonesCsv\":{\"stringValue\":\"" + dynamicGuardianPhonesCsv + "\"},";
   }
-  String initialStatus = "active";
+  String initialStatus = asFalseAlarm ? "false_alarm" : "active";
   jsonBody += "\"type\":{\"stringValue\":\"" + triggerType + "\"},";
   jsonBody += "\"severity\":{\"stringValue\":\"high\"},";
   jsonBody += "\"status\":{\"stringValue\":\"" + initialStatus + "\"},";
+  if (asFalseAlarm || triggerType == "button_false_alarm") {
+    jsonBody += "\"falseAlarm\":{\"booleanValue\":true},";
+    jsonBody += "\"cancellationSource\":{\"stringValue\":\"PHYSICAL_BUTTON_LONG_PRESS\"},";
+    jsonBody +=
+        "\"cancellationReason\":{\"stringValue\":\"SOS button held ≥3s — classified FALSE_ALARM before SOS\"},";
+    jsonBody += "\"falseAlarmAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
+    jsonBody += "\"falseAlarmBy\":{\"stringValue\":\"" + String(DEVICE_ID) + "\"},";
+  }
   jsonBody += "\"message\":{\"stringValue\":\"" + alertMsg + "\"},";
   if (haveCoords) {
     jsonBody += "\"location\":{\"stringValue\":\"" + String(alertLat, 7) + ", " + String(alertLon, 7) + "\"},";
@@ -2190,136 +2426,147 @@ bool triggerFirebaseAlert(double lat, double lon, const String& triggerType) {
                   dynamicStudentUid.length() ? "yes" : "no");
   }
 
+  // Deterministic doc id so long-press cancel can PATCH the same event.
+  if (activeAlertDocId.length() == 0) {
+    activeAlertDocId = String(DEVICE_ID);
+    activeAlertDocId += "_";
+    activeAlertDocId += String(millis());
+  }
+
   // Build full Firestore URL (%28default%29 — raw parentheses break AT+HTTPPARA on A7670)
   String url = "https://firestore.googleapis.com/v1/projects/";
   url += FIREBASE_PROJECT_ID;
-  url += "/databases/%28default%29/documents/emergency_alerts?key=";
+  url += "/databases/%28default%29/documents/emergency_alerts?documentId=";
+  url += activeAlertDocId;
+  url += "&key=";
   url += FIREBASE_API_KEY;
 
-  // Step 1: Terminate any previous HTTP session
-  sendATCommand("AT+HTTPTERM", response, 3000);
-  delay(500);
+  // HTTPS POST with recover+retry. SIMCom 715 (network/SSL) is common after SMS
+  // or a stale PDP — do not treat non-2xx as Firebase success.
+  const int kMaxFirebaseHttpAttempts = 3;
+  for (int attempt = 1; attempt <= kMaxFirebaseHttpAttempts; attempt++) {
+    Serial.printf("[FIREBASE] Alert POST attempt %d/%d\n", attempt,
+                  kMaxFirebaseHttpAttempts);
+    flushModemBuffer();
 
-  // Step 2: Configure SSL context 0 BEFORE enabling SSL on HTTP
-  // This is the only reliable way to connect to Google APIs over cellular without a cert store
-  sendATCommand("AT+CSSLCFG=\"authmode\",0,0", response, 3000);
-  sendATCommand("AT+CSSLCFG=\"sslversion\",0,4", response, 3000);
-  sendATCommand("AT+CSSLCFG=\"ignorelocaltime\",0,1", response, 3000);
-  sendATCommand("AT+CSSLCFG=\"enableSNI\",0,1", response, 3000);
-  Serial.println("[FIREBASE] SSL context configured (no cert verification).");
-
-  // Step 3: Initialize HTTP service
-  if (!sendATCommand("AT+HTTPINIT", response, 5000)) {
-    Serial.println("[FIREBASE] AT+HTTPINIT failed: " + response);
-    return false;
-  }
-  Serial.println("[FIREBASE] HTTP service initialized.");
-
-  // Step 4: Enable SSL for this HTTP session (REQUIRED for HTTPS on A7670)
-  sendATCommand("AT+HTTPSSL=1", response, 3000);
-  Serial.println("[FIREBASE] SSL enabled for HTTP session.");
-
-  // Step 5: Set PDP bearer context ID
-  sendATCommand("AT+HTTPPARA=\"CID\",1", response, 3000);
-
-  // Step 6: Link SSL context 0 to this HTTP session
-  sendATCommand("AT+HTTPPARA=\"SSLCFG\",0", response, 3000);
-
-  // Step 7: Set the target URL
-  sendATCommand("AT+HTTPPARA=\"URL\",\"" + url + "\"", response, 3000);
-
-  // Step 8: Set Content-Type header
-  sendATCommand("AT+HTTPPARA=\"CONTENT\",\"application/json\"", response, 3000);
-
-
-  // Step 6: Send input data size and wait for DOWNLOAD prompt
-  modemSerial.println("AT+HTTPDATA=" + String(jsonBody.length()) + ",20000");
-
-  unsigned long t = millis();
-  String atResp = "";
-  bool gotDownload = false;
-  while (millis() - t < 8000) {
-    // Read response
-    while (modemSerial.available()) {
-      char c = modemSerial.read();
-      atResp += c;
-    }
-    if (atResp.indexOf("DOWNLOAD") != -1) {
-      gotDownload = true;
-      break;
-    }
-    delay(100);
-  }
-
-  if (!gotDownload) {
-    Serial.println("[FIREBASE] HTTPDATA prompt failed: " + atResp);
+    // Step 1: Terminate any previous HTTP session
     sendATCommand("AT+HTTPTERM", response, 3000);
+    delay(attempt == 1 ? 400 : 700);
+
+    // Step 2: SSL context 0 — no cert store on cellular; authmode=0
+    // Attempt 1: sslversion=4 (ALL). Later attempts: TLS1.2 after recover.
+    const int sslVersion = (attempt == 1) ? 4 : 3;
+    sendATCommand("AT+CSSLCFG=\"authmode\",0,0", response, 3000);
+    sendATCommand("AT+CSSLCFG=\"sslversion\",0," + String(sslVersion), response, 3000);
+    sendATCommand("AT+CSSLCFG=\"ignorelocaltime\",0,1", response, 3000);
+    sendATCommand("AT+CSSLCFG=\"enableSNI\",0,1", response, 3000);
+    Serial.printf("[FIREBASE] SSL context ready (sslversion=%d, no cert verify).\n",
+                  sslVersion);
+
+    // Step 3: Initialize HTTP service
+    if (!sendATCommand("AT+HTTPINIT", response, 5000)) {
+      Serial.println("[FIREBASE] AT+HTTPINIT failed: " + response);
+      if (attempt < kMaxFirebaseHttpAttempts) {
+        recoverAppNetworkForHttps(-1);
+        continue;
+      }
+      return false;
+    }
+    Serial.println("[FIREBASE] HTTP service initialized.");
+
+    // Step 4–8: HTTPS session params
+    sendATCommand("AT+HTTPSSL=1", response, 3000);
+    if (!sendATCommand("AT+HTTPPARA=\"CID\",1", response, 3000)) {
+      sendATCommand("AT+HTTPPARA=\"CID\",0", response, 3000);
+    }
+    sendATCommand("AT+HTTPPARA=\"SSLCFG\",0", response, 3000);
+    sendATCommand("AT+HTTPPARA=\"URL\",\"" + url + "\"", response, 3000);
+    sendATCommand("AT+HTTPPARA=\"CONTENT\",\"application/json\"", response, 3000);
+
+    modemSerial.println("AT+HTTPDATA=" + String(jsonBody.length()) + ",20000");
+
+    unsigned long t = millis();
+    String atResp = "";
+    bool gotDownload = false;
+    while (millis() - t < 8000) {
+      while (modemSerial.available()) {
+        char c = modemSerial.read();
+        atResp += c;
+      }
+      if (atResp.indexOf("DOWNLOAD") != -1) {
+        gotDownload = true;
+        break;
+      }
+      delay(100);
+    }
+
+    if (!gotDownload) {
+      Serial.println("[FIREBASE] HTTPDATA prompt failed: " + atResp);
+      sendATCommand("AT+HTTPTERM", response, 3000);
+      if (attempt < kMaxFirebaseHttpAttempts) {
+        recoverAppNetworkForHttps(-1);
+        continue;
+      }
+      return false;
+    }
+
+    // Chunk JSON to avoid UART FIFO overflow
+    size_t totalLen = jsonBody.length();
+    size_t sent = 0;
+    while (sent < totalLen) {
+      size_t toSend = (totalLen - sent > 512) ? 512 : (totalLen - sent);
+      modemSerial.print(jsonBody.substring(sent, sent + toSend));
+      sent += toSend;
+      delay(5);
+    }
+    delay(800);
+
+    atResp = "";
+    t = millis();
+    while (millis() - t < 5000) {
+      while (modemSerial.available()) {
+        char c = modemSerial.read();
+        atResp += c;
+      }
+      if (atResp.indexOf("OK") != -1) break;
+      delay(100);
+    }
+    Serial.println("[FIREBASE] Data staged. Sending POST request...");
+
+    modemSerial.println("AT+HTTPACTION=1");
+
+    int httpCode = -1;
+    int dataLen = 0;
+    Serial.println("[FIREBASE] Waiting for server response (up to 60s)...");
+    bool gotAction = waitHttpActionResult(1, httpCode, dataLen, 60000UL);
+    sendATCommand("AT+HTTPTERM", response, 3000);
+
+    if (gotAction && (httpCode == 200 || httpCode == 201)) {
+      Serial.printf("[FIREBASE] Alert uploaded successfully! (HTTP %d, attempt %d)\n",
+                    httpCode, attempt);
+      return true;
+    }
+
+    Serial.printf("[FIREBASE] Alert POST failed (got=%d code=%d size=%d attempt=%d)\n",
+                  gotAction ? 1 : 0, httpCode, dataLen, attempt);
+
+    // Retry on network/SSL modem codes and timeouts (715 is the usual SOS miss).
+    const bool retryable =
+        !gotAction || httpCode == 715 || httpCode == 706 || httpCode == 709 ||
+        httpCode == 710 || httpCode == 711 || httpCode == 712 || httpCode == 713 ||
+        httpCode == 714 || httpCode == 716 || httpCode == 717 || httpCode < 0 ||
+        (httpCode >= 500 && httpCode < 600);
+    if (attempt < kMaxFirebaseHttpAttempts && retryable) {
+      recoverAppNetworkForHttps(httpCode);
+      delay(500 * attempt);
+      continue;
+    }
+
+    Serial.println("[FIREBASE] Giving up — parent app will not see this alert until retry.");
     return false;
   }
 
-  // Step 7: Send the JSON body in 512-byte chunks to avoid UART FIFO buffer overflow
-  size_t totalLen = jsonBody.length();
-  size_t sent = 0;
-  while (sent < totalLen) {
-    size_t toSend = (totalLen - sent > 512) ? 512 : (totalLen - sent);
-    modemSerial.print(jsonBody.substring(sent, sent + toSend));
-    sent += toSend;
-    delay(5);
-  }
-  delay(1000);
-
-  // Wait for OK
-  atResp = "";
-  t = millis();
-  while (millis() - t < 5000) {
-    while (modemSerial.available()) {
-      char c = modemSerial.read();
-      atResp += c;
-    }
-    if (atResp.indexOf("OK") != -1) break;
-    delay(100);
-  }
-  Serial.println("[FIREBASE] Data staged. Sending POST request...");
-
-  // Step 8: Execute HTTP POST (1 = POST)
-  modemSerial.println("AT+HTTPACTION=1");
-
-  // Step 9: Wait for +HTTPACTION URC
-  // SSL handshake over cellular can take up to 60 seconds — wait the full window
-  atResp = "";
-  t = millis();
-  bool success = false;
-  Serial.println("[FIREBASE] Waiting for server response (up to 60s)...");
-  while (millis() - t < 60000) {
-    while (modemSerial.available()) {
-      char c = modemSerial.read();
-      atResp += c;
-    }
-    if (atResp.indexOf("+HTTPACTION:") != -1) {
-      Serial.println("[FIREBASE] HTTP Response: " + atResp);
-      if (atResp.indexOf(",200,") != -1 || atResp.indexOf(",201,") != -1) {
-        success = true;
-        Serial.println("[FIREBASE] Alert uploaded successfully!");
-      } else {
-        // Print the SIMCom error code for easier debugging
-        Serial.println("[FIREBASE] Error — check SIMCom code in response above.");
-      }
-      break;
-    }
-    // Print a dot every 5 seconds so we can see it is still alive
-    if ((millis() - t) % 5000 < 200) {
-      Serial.print(".");
-    }
-    delay(200);
-  }
-
-  if (!success && atResp.indexOf("+HTTPACTION:") == -1) {
-    Serial.println("[FIREBASE] Timeout waiting for server response.");
-  }
-
-  // Step 10: Terminate HTTP service
-  sendATCommand("AT+HTTPTERM", response, 3000);
-  return success;
+  return false;
 }
 
 
@@ -4689,23 +4936,200 @@ bool checkVoiceHelpTrigger() {
 }
 
 
+// PATCH emergency_alerts/{docId} → false_alarm (same card on Parent Alerts).
+bool patchFalseAlarmToFirestore(const String& docId) {
+  if (docId.length() == 0) return false;
+
+  Serial.printf("[FIREBASE] PATCH false_alarm on emergency_alerts/%s\n",
+                docId.c_str());
+  String response;
+  flushModemBuffer();
+  ensureModemResponsive("before false-alarm PATCH");
+  if (!ensureAppNetwork()) {
+    Serial.println("[FIREBASE] Packet data unavailable for false-alarm PATCH.");
+  }
+
+  String rfcTimestamp = getNetworkTimeRFC3339();
+  String jsonBody = "{\"fields\":{";
+  jsonBody += "\"status\":{\"stringValue\":\"false_alarm\"},";
+  jsonBody += "\"falseAlarm\":{\"booleanValue\":true},";
+  jsonBody +=
+      "\"cancellationSource\":{\"stringValue\":\"PHYSICAL_BUTTON_LONG_PRESS\"},";
+  jsonBody +=
+      "\"cancellationReason\":{\"stringValue\":\"SOS button held ≥3s — ACTIVE alert cancelled as FALSE_ALARM\"},";
+  jsonBody += "\"falseAlarmAt\":{\"timestampValue\":\"" + rfcTimestamp + "\"},";
+  jsonBody += "\"falseAlarmBy\":{\"stringValue\":\"" + String(DEVICE_ID) + "\"},";
+  jsonBody +=
+      "\"message\":{\"stringValue\":\"SAFEWALK FALSE ALARM: Previous SOS cancelled by 3s button hold — no further emergency.\"},";
+  jsonBody +=
+      "\"smsSubmissionStatus\":{\"stringValue\":\"cancelled_false_alarm_hold\"}";
+  jsonBody += "}}";
+
+  String url = "https://firestore.googleapis.com/v1/projects/";
+  url += FIREBASE_PROJECT_ID;
+  url += "/databases/%28default%29/documents/emergency_alerts/";
+  url += docId;
+  url += "?updateMask.fieldPaths=status";
+  url += "&updateMask.fieldPaths=falseAlarm";
+  url += "&updateMask.fieldPaths=cancellationSource";
+  url += "&updateMask.fieldPaths=cancellationReason";
+  url += "&updateMask.fieldPaths=falseAlarmAt";
+  url += "&updateMask.fieldPaths=falseAlarmBy";
+  url += "&updateMask.fieldPaths=message";
+  url += "&updateMask.fieldPaths=smsSubmissionStatus";
+  url += "&key=";
+  url += FIREBASE_API_KEY;
+
+  const int kMaxAttempts = 3;
+  for (int attempt = 1; attempt <= kMaxAttempts; attempt++) {
+    Serial.printf("[FIREBASE] False-alarm PATCH attempt %d/%d\n", attempt,
+                  kMaxAttempts);
+    flushModemBuffer();
+    sendATCommand("AT+HTTPTERM", response, 2000);
+    delay(attempt == 1 ? 300 : 600);
+
+    const int sslVersion = (attempt == 1) ? 4 : 3;
+    sendATCommand("AT+CSSLCFG=\"authmode\",0,0", response, 2000);
+    sendATCommand("AT+CSSLCFG=\"sslversion\",0," + String(sslVersion), response,
+                  2000);
+    sendATCommand("AT+CSSLCFG=\"ignorelocaltime\",0,1", response, 2000);
+    sendATCommand("AT+CSSLCFG=\"enableSNI\",0,1", response, 2000);
+
+    if (!sendATCommand("AT+HTTPINIT", response, 4000)) {
+      if (attempt < kMaxAttempts) {
+        recoverAppNetworkForHttps(-1);
+        continue;
+      }
+      return false;
+    }
+    sendATCommand("AT+HTTPSSL=1", response, 2000);
+    if (!sendATCommand("AT+HTTPPARA=\"CID\",1", response, 2000)) {
+      sendATCommand("AT+HTTPPARA=\"CID\",0", response, 2000);
+    }
+    sendATCommand("AT+HTTPPARA=\"SSLCFG\",0", response, 2000);
+    sendATCommand("AT+HTTPPARA=\"URL\",\"" + url + "\"", response, 2000);
+    sendATCommand("AT+HTTPPARA=\"CONTENT\",\"application/json\"", response, 2000);
+
+    modemSerial.println("AT+HTTPDATA=" + String(jsonBody.length()) + ",10000");
+    delay(200);
+    modemSerial.print(jsonBody);
+    delay(500);
+
+    modemSerial.println("AT+HTTPACTION=5");  // PATCH
+    int httpCode = -1;
+    int dataLen = 0;
+    bool got = waitHttpActionResult(5, httpCode, dataLen, 45000UL);
+    sendATCommand("AT+HTTPTERM", response, 2000);
+
+    if (got && (httpCode == 200 || httpCode == 201)) {
+      Serial.printf("[FIREBASE] False-alarm PATCH OK (HTTP %d)\n", httpCode);
+      return true;
+    }
+
+    Serial.printf("[FIREBASE] False-alarm PATCH failed (code=%d attempt=%d)\n",
+                  httpCode, attempt);
+    const bool retryable =
+        !got || httpCode == 715 || httpCode == 706 || httpCode == 709 ||
+        httpCode == 710 || httpCode == 711 || httpCode < 0 ||
+        (httpCode >= 500 && httpCode < 600);
+    if (attempt < kMaxAttempts && retryable) {
+      recoverAppNetworkForHttps(httpCode);
+      delay(400 * attempt);
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+// Hold ≥3s while SOS ACTIVE: convert the same Firestore alert to false_alarm.
+void cancelActiveSosAsFalseAlarm(const char* source) {
+  restoreActiveAlertFromNvs();
+  if (activeAlertDocId.length() == 0) {
+    activeAlertDocId = "LATEST";  // parent resolves newest ACTIVE for this device
+  }
+  sosSessionActive = true;
+  if (emergencyAlertBusy) {
+    pendingFalseAlarmSync = true;
+    falseAlarmCancelPending = true;
+    sosCancelRequested = true;
+    Serial.println("[BUTTON] FALSE_ALARM cancel deferred — alert busy.");
+    return;
+  }
+
+  emergencyAlertBusy = true;
+  Serial.printf("\n[BUTTON] Cancelling ACTIVE alert → FALSE_ALARM (%s)\n",
+                source ? source : "unknown");
+  Serial.printf("[BUTTON] Target alert id=%s\n", activeAlertDocId.c_str());
+
+  pauseMicrophoneForAlert();
+  String atResp;
+  for (int i = 0; i < 3; i++) {
+    if (sendATCommand("AT", atResp, 500)) break;
+    delay(80);
+  }
+
+  lastSmsSubmissionStatus = "cancelled_false_alarm_hold";
+  lastVoiceKeyword = "BUTTON_FALSE_ALARM_CANCEL";
+
+  const String docId = activeAlertDocId;
+  // 1) Signal devices/{id} so Parent app can force the card update (reliable path).
+  bool signaled = signalDeviceFalseAlarmCancel(docId);
+  // 2) Also PATCH the alert doc directly when modem HTTPS allows (skip LATEST).
+  bool patched = false;
+  if (docId != "LATEST") {
+    patched = patchFalseAlarmToFirestore(docId);
+  }
+  bool ok = signaled || patched;
+  if (ok) {
+    pendingFalseAlarmSync = false;
+    sosSessionActive = false;
+    sosCancelRequested = false;
+    falseAlarmCancelPending = false;
+    clearActiveAlertFromNvs();
+    Serial.printf(
+        "[FIREBASE] FALSE_ALARM applied id=%s (deviceSignal=%d alertPatch=%d)\n",
+        docId.c_str(), signaled ? 1 : 0, patched ? 1 : 0);
+    activeAlertDocId = "";
+  } else {
+    pendingFalseAlarmSync = true;
+    sosCancelRequested = true;
+    falseAlarmCancelPending = true;
+    Serial.println(
+        "[FIREBASE] FALSE_ALARM cancel failed — will retry; id kept in NVS.");
+  }
+
+  recoverMicrophoneListening();
+  emergencyAlertBusy = false;
+  Serial.println(
+      "[BUTTON] Ready — short = SOS, hold ≥3s on ACTIVE = convert to false alarm.");
+}
+
 // Main Emergency Dispatcher Routine (Button Press or Voice 'HELP')
 // Physical SOS and voice HELP share this single path — same contacts, SMS, Firebase.
 void triggerEmergencyAlertProcess(const String& triggerSource) {
   // Hard concurrency guard: never start a second SMS/Firebase process while one runs.
-  // Physical SOS and voice both share this; button still works after the current alert ends.
   if (emergencyAlertBusy) {
     Serial.printf("[ALERT] Ignored duplicate trigger (%s) — alert already processing.\n",
                   triggerSource.c_str());
     return;
   }
   emergencyAlertBusy = true;
-  voiceDiagT7 = millis(); // SOS event activated (before GPS/SMS/Firebase)
+  pendingFalseAlarmSync = false;
+  falseAlarmCancelPending = false;
+  sosCancelRequested = false;
+  activeAlertDocId = String(DEVICE_ID);
+  activeAlertDocId += "_";
+  activeAlertDocId += String(millis());
+  sosSessionActive = true;  // allow 3s hold to PATCH this same alert to false_alarm
+  voiceDiagT7 = millis();
 
   const bool fromVoice = (triggerSource == "voice_help");
   const char* sourceLabel = fromVoice ? "VOICE" : "BUTTON";
   Serial.printf("\n[SOS] Trigger source: %s\n", sourceLabel);
   Serial.printf("[SOS] Device ID: %s\n", DEVICE_ID);
+  Serial.printf("[SOS] Event ID: %s (hold 3s to cancel as false alarm)\n",
+                activeAlertDocId.c_str());
   if (fromVoice) {
     Serial.println("[VOICE] HELP recognized.");
     Serial.println("[VOICE] Recognition confirmed.");
@@ -4718,11 +5142,9 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
   Serial.println("[SOS] Using active device configuration.");
   Serial.printf("[SOS] Config version: %ld\n", dynamicConfigVersion);
 
-  // MUST stop I2S on GPIO25/33 before any AT/LBS/HTTP/SMS or responses stay blank.
   pauseMicrophoneForAlert();
   lastSmsSubmissionStatus = "none";
 
-  // Fast modem wake (few AT pings only).
   String atResp;
   bool modemOk = false;
   for (int i = 0; i < 3; i++) {
@@ -4733,7 +5155,6 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
     Serial.println("[ALERT] Modem UART weak — trying SMS anyway.");
   }
 
-  // Prefer RAM/NVS last-verified contacts so SMS is not delayed. Pull once if empty.
   if (dynamicParentPhone.length() == 0 && dynamicGuardianPhonesCsv.length() == 0) {
     Serial.println("[SOS] No RAM recipients — attempting one Firestore config pull...");
     fetchDeviceConfig();
@@ -4748,14 +5169,9 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
                   dynamicGuardianPhonesCsv.length() ? "yes" : "no");
   }
 
-  // Queue Firebase-only GPS refresh after SOS when the first fix is not live satellite.
-  // Never send a second guardian SMS from this flag.
   pendingEmergencySMSCoordinateUpdate = false;
   pendingUpdateTriggerType = triggerSource;
 
-  // Accurate SOS: use fresh satellite cache immediately; otherwise always wait for a
-  // live GNSS attempt before falling back to last_known / age-gated LBS.
-  // Do NOT prefer boot LBS over a live outdoor GPS fix.
   double lat = 0.0;
   double lon = 0.0;
   processGPSStream();
@@ -4778,46 +5194,126 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
     Serial.println("[ALERT] Location source: none");
   }
 
-  Serial.println("[SMS] Dispatching emergency messages.");
-  voiceDiagT8 = millis(); // SMS transmission begins
-  unsigned long t0 = millis();
-  bool smsSent = sendSMSAlert(lat, lon, triggerSource);
-  voiceDiagT9 = millis(); // SMS transmission result returned
-  Serial.printf("[SOS] SMS dispatch %s in %lu ms (carrier accept ≠ handset delivery)\n",
-                smsSent ? "OK" : "FAIL", millis() - t0);
-  if (triggerSource == "voice_help" && voiceDiagT7 > 0 && voiceDiagT9 >= voiceDiagT7) {
-    Serial.printf(
-        "[VOICE][LATENCY] T7->T8 SMS start=%lums | T8->T9 SMS done=%lums | "
-        "T1->T7 voice-to-SOS=%lums | T7->T9 SOS-to-SMS=%lums\n",
-        (voiceDiagT8 > voiceDiagT7) ? (voiceDiagT8 - voiceDiagT7) : 0UL,
-        (voiceDiagT9 > voiceDiagT8) ? (voiceDiagT9 - voiceDiagT8) : 0UL,
-        (voiceDiagT1 > 0 && voiceDiagT7 >= voiceDiagT1) ? (voiceDiagT7 - voiceDiagT1) : 0UL,
-        voiceDiagT9 - voiceDiagT7);
+  serviceSosButtons();
+
+  // Firebase BEFORE SMS so Parent Alerts updates sooner (was late after SMS+HTTPS).
+  // If user already held 3s during GPS, create directly as false_alarm (same doc id).
+  delay(50);
+  flushModemBuffer();
+  const bool cancelBeforeUpload = sosCancelRequested || falseAlarmCancelPending;
+  bool firebaseSent = false;
+  if (cancelBeforeUpload) {
+    Serial.println(
+        "[SOS] FALSE_ALARM cancel before upload — writing false_alarm (no SMS).");
+    lastSmsSubmissionStatus = "not_sent_false_alarm_cancel";
+    firebaseSent =
+        triggerFirebaseAlert(lat, lon, "button_false_alarm", "false_alarm");
+    Serial.println(firebaseSent ? "[ALERT] FALSE_ALARM uploaded."
+                                : "[ALERT] FALSE_ALARM upload failed.");
+    if (firebaseSent) {
+      sosSessionActive = false;
+      sosCancelRequested = false;
+      falseAlarmCancelPending = false;
+      pendingFalseAlarmSync = false;
+      clearActiveAlertFromNvs();
+      activeAlertDocId = "";
+    } else {
+      pendingFalseAlarmSync = true;
+    }
+  } else {
+    firebaseSent = triggerFirebaseAlert(lat, lon, triggerSource, "active");
+    Serial.println(firebaseSent ? "[ALERT] Firebase uploaded."
+                                : "[ALERT] Firebase failed.");
+    if (firebaseSent && activeAlertDocId.length() > 0) {
+      saveActiveAlertToNvs();
+    }
+
+    // Hold during HTTPS: convert the SAME alert immediately (do not wait for loop).
+    serviceSosButtons();
+    if ((sosCancelRequested || falseAlarmCancelPending) &&
+        activeAlertDocId.length() > 0) {
+      Serial.println(
+          "[SOS] FALSE_ALARM cancel after upload — applying now.");
+      if (firebaseSent) {
+        bool signaled = signalDeviceFalseAlarmCancel(activeAlertDocId);
+        bool patched = patchFalseAlarmToFirestore(activeAlertDocId);
+        if (signaled || patched) {
+          sosSessionActive = false;
+          sosCancelRequested = false;
+          falseAlarmCancelPending = false;
+          pendingFalseAlarmSync = false;
+          clearActiveAlertFromNvs();
+          Serial.printf("[FIREBASE] ACTIVE→FALSE_ALARM id=%s\n",
+                        activeAlertDocId.c_str());
+          activeAlertDocId = "";
+        } else {
+          pendingFalseAlarmSync = true;
+          falseAlarmCancelPending = true;
+          Serial.println("[FIREBASE] FALSE_ALARM cancel failed — will retry.");
+        }
+      }
+    } else {
+      // Still an emergency — send guardian SMS after parent alert is in Firestore.
+      Serial.println("[SMS] Dispatching emergency messages.");
+      voiceDiagT8 = millis();
+      unsigned long t0 = millis();
+      bool smsSent = sendSMSAlert(lat, lon, triggerSource);
+      voiceDiagT9 = millis();
+      Serial.printf(
+          "[SOS] SMS dispatch %s in %lu ms (carrier accept ≠ handset delivery)\n",
+          smsSent ? "OK" : "FAIL", millis() - t0);
+      if (triggerSource == "voice_help" && voiceDiagT7 > 0 &&
+          voiceDiagT9 >= voiceDiagT7) {
+        Serial.printf(
+            "[VOICE][LATENCY] T7->T8 SMS start=%lums | T8->T9 SMS done=%lums | "
+            "T1->T7 voice-to-SOS=%lums | T7->T9 SOS-to-SMS=%lums\n",
+            (voiceDiagT8 > voiceDiagT7) ? (voiceDiagT8 - voiceDiagT7) : 0UL,
+            (voiceDiagT9 > voiceDiagT8) ? (voiceDiagT9 - voiceDiagT8) : 0UL,
+            (voiceDiagT1 > 0 && voiceDiagT7 >= voiceDiagT1)
+                ? (voiceDiagT7 - voiceDiagT1)
+                : 0UL,
+            voiceDiagT9 - voiceDiagT7);
+      }
+
+      // Hold during/after SMS can still convert the card.
+      serviceSosButtons();
+      if ((sosCancelRequested || falseAlarmCancelPending) &&
+          activeAlertDocId.length() > 0 && firebaseSent) {
+        Serial.println(
+            "[SOS] FALSE_ALARM cancel after SMS — PATCHing same alert now.");
+        bool signaled = signalDeviceFalseAlarmCancel(activeAlertDocId);
+        bool patched = patchFalseAlarmToFirestore(activeAlertDocId);
+        if (signaled || patched) {
+          sosSessionActive = false;
+          sosCancelRequested = false;
+          falseAlarmCancelPending = false;
+          pendingFalseAlarmSync = false;
+          clearActiveAlertFromNvs();
+          Serial.printf("[FIREBASE] ACTIVE→FALSE_ALARM id=%s\n",
+                        activeAlertDocId.c_str());
+          activeAlertDocId = "";
+        } else {
+          pendingFalseAlarmSync = true;
+          falseAlarmCancelPending = true;
+        }
+      }
+    }
   }
 
-  delay(100);
-  flushModemBuffer();
-
-  // Firestore alert AFTER SMS so cellular SMS is not blocked by HTTP.
-  bool firebaseSent = triggerFirebaseAlert(lat, lon, triggerSource);
-  Serial.println(firebaseSent ? "[ALERT] Firebase uploaded." : "[ALERT] Firebase failed.");
-  if (isValidLatLon(lat, lon)) {
+  if (firebaseSent && isValidLatLon(lat, lon) && sosSessionActive) {
     syncDeviceCoordinatesToFirestore(lat, lon);
   }
 
-  // If SOS had to use last_known / LBS, keep polling for a fresher satellite fix
-  // and push it to Firebase only (no second SMS).
-  if (globalLocationSource != "FRESH_GPS" && globalLocationSource != "device_gps") {
+  if (sosSessionActive && globalLocationSource != "FRESH_GPS" &&
+      globalLocationSource != "device_gps") {
     pendingEmergencySMSCoordinateUpdate = true;
     Serial.println("[GPS] Will refresh Firebase if a fresher satellite fix arrives.");
   }
 
   if (triggerSource == "voice_help") {
-    Serial.println("[SMS] Emergency SMS done.");
+    Serial.println("[SMS] Emergency path done.");
   }
 
-  // Keep voice SOS locked until cooldown + quiet + fresh utterance. Mic may listen,
-  // but checkVoiceHelpTrigger cannot accept another HELP until rearmed.
   lastVoiceTriggerTime = millis();
   voiceDetectorArmed = false;
   voiceKeywordCurrentlyActive = false;
@@ -4827,12 +5323,16 @@ void triggerEmergencyAlertProcess(const String& triggerSource) {
   voiceRearmGraceUntilMs = 0;
   voiceFreshUtteranceRequired = true;
   voiceSawQuietSinceArm = false;
-  // Reset latency markers for the next HELP utterance.
   voiceDiagT1 = voiceDiagT2 = voiceDiagT3 = voiceDiagT4 = 0;
   voiceDiagT5 = voiceDiagT6 = voiceDiagT7 = voiceDiagT8 = voiceDiagT9 = 0;
   recoverMicrophoneListening();
   Serial.printf("[VOICE] Mic restarted. Voice SOS locked for %lu s + quiet, then fresh HELP.\n",
                 VOICE_COOLDOWN_MS / 1000UL);
+  if (sosSessionActive) {
+    Serial.printf(
+        "[SOS] Session ACTIVE id=%s — hold button 3s to convert to FALSE_ALARM.\n",
+        activeAlertDocId.c_str());
+  }
   emergencyAlertBusy = false;
 }
 

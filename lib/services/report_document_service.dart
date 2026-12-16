@@ -7,6 +7,7 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 
 import '../utils/manila_time.dart';
+import 'system_admin_service.dart';
 
 /// Structured PDF / DOCX export for system and movement-history reports.
 class ReportDocumentService {
@@ -219,7 +220,13 @@ class ReportDocumentService {
             pw.Text('None', style: const pw.TextStyle(fontSize: 10))
           else
             pw.TableHelper.fromTextArray(
-              headers: const ['Name / Email', 'Status', 'Type', 'Location', 'Time'],
+              headers: const [
+                'Name / Email',
+                'Status',
+                'Type',
+                'Location / Place',
+                'Time',
+              ],
               data: [
                 for (final alert in recentAlerts)
                   [
@@ -230,7 +237,7 @@ class ReportDocumentService {
                         .toString(),
                     (alert['status'] ?? '—').toString(),
                     (alert['type'] ?? '—').toString(),
-                    (alert['location'] ?? '—').toString(),
+                    SystemAdminService.formatAlertLocation(alert),
                     (alert['timestamp'] ?? alert['clientTimestamp'] ?? '—')
                         .toString(),
                   ],
@@ -340,6 +347,25 @@ class ReportDocumentService {
       );
     }
 
+    final recentAlerts = List<Map<String, dynamic>>.from(
+      (report['recentAlerts'] as List?)?.map(
+            (item) => Map<String, dynamic>.from(item as Map),
+          ) ??
+          const <Map<String, dynamic>>[],
+    );
+    final alertRows = StringBuffer();
+    for (final alert in recentAlerts) {
+      alertRows.writeln(
+        '<w:tr>'
+        '${_cell((alert['fullName'] ?? alert['userName'] ?? alert['email'] ?? '—').toString())}'
+        '${_cell((alert['status'] ?? '—').toString())}'
+        '${_cell((alert['type'] ?? '—').toString())}'
+        '${_cell(SystemAdminService.formatAlertLocation(alert).replaceAll('\n', ' · '))}'
+        '${_cell((alert['timestamp'] ?? alert['clientTimestamp'] ?? '—').toString())}'
+        '</w:tr>',
+      );
+    }
+
     final body = '''
 <w:body>
   <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>$institutionName</w:t></w:r></w:p>
@@ -362,6 +388,19 @@ class ReportDocumentService {
     </w:tr>
     ${deviceRows.isEmpty ? '<w:tr>${_cell('None')}${_cell('')}${_cell('')}${_cell('')}${_cell('')}${_cell('')}</w:tr>' : deviceRows.toString()}
   </w:tbl>
+  <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Recent Emergency Alerts</w:t></w:r></w:p>
+  <w:tbl>
+    <w:tblPr><w:tblW w:w="5000" w:type="pct"/></w:tblPr>
+    <w:tr>
+      ${_cell('Name / Email', bold: true)}
+      ${_cell('Status', bold: true)}
+      ${_cell('Type', bold: true)}
+      ${_cell('Location / Place', bold: true)}
+      ${_cell('Time', bold: true)}
+    </w:tr>
+    ${alertRows.isEmpty ? '<w:tr>${_cell('None')}${_cell('')}${_cell('')}${_cell('')}${_cell('')}</w:tr>' : alertRows.toString()}
+  </w:tbl>
+  <w:p><w:r><w:t>Confidential — authorized administrators only.</w:t></w:r></w:p>
   <w:sectPr>
     <w:pgSz w:w="11906" w:h="16838"/>
     <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>

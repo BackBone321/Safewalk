@@ -179,6 +179,7 @@ class AuthService {
     required String fullName,
     required String email,
     required String phoneNumber,
+    String secondaryPhoneNumber = '',
     required String password,
     required String role,
     required String otpCode,
@@ -226,11 +227,13 @@ class AuthService {
     await user.updateDisplayName(fullName.trim());
     await user.sendEmailVerification();
 
+    final secondary = secondaryPhoneNumber.trim();
     await _firestore.collection('users').doc(user.uid).set({
       'uid': user.uid,
       'fullName': fullName.trim(),
       'email': normalizedEmail,
       'phoneNumber': phoneNumber.trim(),
+      'secondaryPhoneNumber': secondary,
       'role': role.trim().toLowerCase(),
       'createdAt': FieldValue.serverTimestamp(),
     });
@@ -242,6 +245,7 @@ class AuthService {
     required String fullName,
     required String email,
     required String phoneNumber,
+    String secondaryPhoneNumber = '',
     required String password,
     required String role,
   }) async {
@@ -251,11 +255,13 @@ class AuthService {
     );
 
     final normalizedPhone = _normalizePhoneForLookup(phoneNumber);
+    final secondary = secondaryPhoneNumber.trim();
     await _firestore.collection('users').doc(credential.user!.uid).set({
       'uid': credential.user!.uid,
       'fullName': fullName.trim(),
       'email': email.trim().toLowerCase(),
       'phoneNumber': normalizedPhone.isNotEmpty ? normalizedPhone : phoneNumber.trim(),
+      'secondaryPhoneNumber': secondary,
       'role': role.trim().toLowerCase(),
       'accountStatus': 'active',
       'createdAt': FieldValue.serverTimestamp(),

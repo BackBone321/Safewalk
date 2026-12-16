@@ -37,14 +37,13 @@ class _RegisterPageState extends State<RegisterPage>
   final _fullNameCtrl = TextEditingController();
   final _emailCtrl = TextEditingController();
   final _phoneCtrl = TextEditingController();
+  final _secondaryPhoneCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
   final _confirmCtrl = TextEditingController();
   final _otpCtrl = TextEditingController();
 
   final AuthService _authService = AuthService();
 
-  /// Parent-only registration — student accounts are no longer offered.
-  final String _accountType = 'Parent';
   bool _obscurePass = true;
   bool _obscureConfirm = true;
   bool _isLoading = false;
@@ -83,6 +82,7 @@ class _RegisterPageState extends State<RegisterPage>
     _fullNameCtrl.dispose();
     _emailCtrl.dispose();
     _phoneCtrl.dispose();
+    _secondaryPhoneCtrl.dispose();
     _passCtrl.dispose();
     _confirmCtrl.dispose();
     _otpCtrl.dispose();
@@ -115,8 +115,22 @@ class _RegisterPageState extends State<RegisterPage>
 
     if (!_isValidPhone(phone)) {
       _showMessage(
-        'Enter a valid phone number (e.g. 09XXXXXXXXX or +639XXXXXXXXX).',
+        'Enter a valid primary phone number (e.g. 09XXXXXXXXX or +639XXXXXXXXX).',
       );
+      return false;
+    }
+
+    final secondary = _secondaryPhoneCtrl.text.trim();
+    if (secondary.isNotEmpty && !_isValidPhone(secondary)) {
+      _showMessage(
+        'Enter a valid secondary phone number, or leave it blank.',
+      );
+      return false;
+    }
+    if (secondary.isNotEmpty &&
+        GuardianPhone.normalize(secondary) ==
+            GuardianPhone.normalize(phone)) {
+      _showMessage('Secondary phone must differ from the primary number.');
       return false;
     }
 
@@ -141,6 +155,20 @@ class _RegisterPageState extends State<RegisterPage>
   bool _isValidPhone(String raw) {
     // Strict Philippine mobile → +639XXXXXXXXX (#8).
     return GuardianPhone.isValid(raw);
+  }
+
+  String _normalizePhone(String raw) {
+    final phone = raw.trim().replaceAll(RegExp(r'[\s\-().]'), '');
+    if (phone.startsWith('09') && phone.length == 11) {
+      return '+63${phone.substring(1)}';
+    }
+    if (phone.startsWith('639') && phone.length == 12) {
+      return '+$phone';
+    }
+    if (phone.startsWith('9') && phone.length == 10) {
+      return '+63$phone';
+    }
+    return phone;
   }
 
   Future<void> _showTermsDialog() async {
@@ -204,22 +232,18 @@ class _RegisterPageState extends State<RegisterPage>
     setState(() => _isLoading = true);
 
     try {
-      final phone = _phoneCtrl.text.trim().replaceAll(RegExp(r'[\s\-().]'), '');
-      String normalizedPhone = phone;
-      if (phone.startsWith('09') && phone.length == 11) {
-        normalizedPhone = '+63${phone.substring(1)}';
-      } else if (phone.startsWith('639') && phone.length == 12) {
-        normalizedPhone = '+$phone';
-      } else if (phone.startsWith('9') && phone.length == 10) {
-        normalizedPhone = '+63$phone';
-      }
+      final normalizedPhone = _normalizePhone(_phoneCtrl.text);
+      final secondaryRaw = _secondaryPhoneCtrl.text.trim();
+      final normalizedSecondary =
+          secondaryRaw.isEmpty ? '' : _normalizePhone(secondaryRaw);
 
       await _authService.registerWithEmailOtp(
         fullName: _fullNameCtrl.text.trim(),
         email: _emailCtrl.text.trim(),
         phoneNumber: normalizedPhone,
+        secondaryPhoneNumber: normalizedSecondary,
         password: _passCtrl.text.trim(),
-        role: _accountType.toLowerCase(),
+        role: 'parent',
         otpCode: otp,
       );
 
@@ -339,7 +363,7 @@ class _RegisterPageState extends State<RegisterPage>
                                     const SizedBox(height: 20),
 
                                     _LightField(
-                                      label: 'FULL NAME',
+                                      label: 'GUARDIAN / PARENT NAME',
                                       hint: 'Enter your full name',
                                       controller: _fullNameCtrl,
                                       keyboardType: TextInputType.name,
@@ -357,70 +381,40 @@ class _RegisterPageState extends State<RegisterPage>
                                     const SizedBox(height: 18),
 
                                     _LightField(
-                                      label: 'PHONE NUMBER',
+                                      label: 'PRIMARY MOBILE (SOS SMS)',
                                       hint: '+63 9XXXXXXXXX',
                                       controller: _phoneCtrl,
                                       keyboardType: TextInputType.phone,
                                       prefixIcon: Icons.phone_outlined,
                                     ),
-                                    const SizedBox(height: 18),
-
-                                    Text(
-                                      'ACCOUNT TYPE',
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        letterSpacing: 3,
-                                        color: _C.gold.withOpacity(0.9),
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 8),
-
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 14,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: _C.offWhite,
-                                        borderRadius: BorderRadius.circular(14),
-                                        border: Border.all(
-                                          color: _C.border.withOpacity(0.55),
-                                          width: 1.2,
-                                        ),
-                                      ),
-                                      child: DropdownButtonHideUnderline(
-                                        child: DropdownButton<String>(
-                                          value: _accountType,
-                                          isExpanded: true,
-                                          borderRadius: BorderRadius.circular(
-                                            14,
-                                          ),
-                                          dropdownColor: _C.white,
-                                          style: const TextStyle(
-                                            fontSize: 14,
-                                            color: _C.textMain,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                          items: const [
-                                            DropdownMenuItem(
-                                              value: 'Parent',
-                                              child: Text('Parent'),
-                                            ),
-                                          ],
-                                          onChanged: null,
-                                        ),
-                                      ),
-                                    ),
                                     const SizedBox(height: 8),
                                     const Text(
-                                      'Safewalk accounts are for parents only. '
-                                      'Children are managed through paired devices — no student login.',
+                                      'Used as the primary SOS/HELP SMS recipient when you register a Safewalk device.',
                                       style: TextStyle(
                                         fontSize: 12,
                                         color: _C.textSub,
                                         height: 1.35,
                                       ),
                                     ),
+                                    const SizedBox(height: 18),
+
+                                    _LightField(
+                                      label: 'SECONDARY MOBILE (OPTIONAL SOS)',
+                                      hint: 'Optional · 09XXXXXXXXX',
+                                      controller: _secondaryPhoneCtrl,
+                                      keyboardType: TextInputType.phone,
+                                      prefixIcon: Icons.phone_outlined,
+                                    ),
+                                    const SizedBox(height: 8),
+                                    const Text(
+                                      'Optional second number that also receives SOS/HELP SMS from paired devices.',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: _C.textSub,
+                                        height: 1.35,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 18),
 
                                     if (_otpRequested) ...[
                                       const SizedBox(height: 26),

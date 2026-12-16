@@ -1,7 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../models/guardian_contact.dart';
 import '../models/managed_device.dart';
@@ -17,6 +15,7 @@ class MyDevicesPage extends StatefulWidget {
     required this.parentUid,
     required this.parentName,
     required this.parentPhone,
+    this.parentSecondaryPhone = '',
     this.parentEmail = '',
     this.linkedStudents = const [],
     this.onTrackChild,
@@ -28,6 +27,8 @@ class MyDevicesPage extends StatefulWidget {
   final String parentUid;
   final String parentName;
   final String parentPhone;
+  /// Optional second SOS SMS number from account registration / profile.
+  final String parentSecondaryPhone;
   final String parentEmail;
   /// Legacy optional list — parent-only mode no longer requires student accounts.
   final List<LinkedChildOption> linkedStudents;
@@ -113,6 +114,16 @@ class _MyDevicesPageState extends State<MyDevicesPage> {
   }
 
   Future<void> _openAddDevice() async {
+    final accountPhone = widget.parentPhone.trim();
+    if (!GuardianPhone.isValid(accountPhone)) {
+      _snack(
+        'Set a valid phone number on your account profile first. '
+        'SOS SMS recipients come from registration / profile.',
+        error: true,
+      );
+      return;
+    }
+
     final result = await showModalBottomSheet<_PairFormResult>(
       context: context,
       isScrollControlled: true,
@@ -120,6 +131,11 @@ class _MyDevicesPageState extends State<MyDevicesPage> {
       builder: (ctx) => const _PairDeviceSheet(),
     );
     if (result == null) return;
+
+    final guardianName = widget.parentName.trim().isEmpty
+        ? 'Guardian'
+        : widget.parentName.trim();
+    final secondary = widget.parentSecondaryPhone.trim();
 
     setState(() => _busyDeviceId = result.deviceId);
     try {
@@ -131,9 +147,9 @@ class _MyDevicesPageState extends State<MyDevicesPage> {
         rawDeviceId: result.deviceId,
         childName: result.studentName,
         deviceNickname: result.nickname,
-        guardianName: result.guardianName,
-        guardianMobileNumber: result.guardianMobile,
-        secondaryGuardianMobileNumber: result.secondaryGuardianMobile,
+        guardianName: guardianName,
+        guardianMobileNumber: accountPhone,
+        secondaryGuardianMobileNumber: secondary,
       );
       _restartDeviceStream();
       _snack(
@@ -485,8 +501,8 @@ class _MyDevicesPageState extends State<MyDevicesPage> {
         title: const Text('Remove device?', style: TextStyle(fontFamily: _hf)),
         content: Text(
           'Remove "${device.deviceName}" from your parent account?\n\n'
-          'You will lose live tracking for this device. '
-          'Emergency history and GPS records are preserved.',
+          'This clears child name, SOS contacts, and ownership for this device. '
+          'It will disappear from My Devices immediately.',
           style: const TextStyle(fontFamily: _bf, height: 1.4),
         ),
         actions: [
@@ -494,7 +510,7 @@ class _MyDevicesPageState extends State<MyDevicesPage> {
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Remove'),
+            child: const Text('Unpair'),
           ),
         ],
       ),
@@ -506,9 +522,10 @@ class _MyDevicesPageState extends State<MyDevicesPage> {
         parentUid: widget.parentUid,
         deviceId: device.deviceId,
       );
-      _snack('Device removed from your account.');
+      _restartDeviceStream();
+      _snack('Device unpaired. It is no longer on your account.');
     } catch (e) {
-      _snack('$e', error: true);
+      _snack(e.toString().replaceFirst('Bad state: ', ''), error: true);
     } finally {
       if (mounted) setState(() => _busyDeviceId = null);
     }
@@ -1138,17 +1155,11 @@ class _PairFormResult {
     required this.deviceId,
     required this.nickname,
     required this.studentName,
-    required this.guardianName,
-    required this.guardianMobile,
-    this.secondaryGuardianMobile = '',
   });
 
   final String deviceId;
   final String nickname;
   final String studentName;
-  final String guardianName;
-  final String guardianMobile;
-  final String secondaryGuardianMobile;
 }
 
 class _PairDeviceSheet extends StatefulWidget {
@@ -1165,51 +1176,22 @@ class _PairDeviceSheetState extends State<_PairDeviceSheet> {
   final _idCtrl = TextEditingController();
   final _nickCtrl = TextEditingController();
   final _childCtrl = TextEditingController();
-  final _guardianNameCtrl = TextEditingController();
-  final _guardianPhoneCtrl = TextEditingController();
-  final _secondaryPhoneCtrl = TextEditingController();
-  bool _scanning = false;
 
   @override
   void dispose() {
     _idCtrl.dispose();
     _nickCtrl.dispose();
     _childCtrl.dispose();
-    _guardianNameCtrl.dispose();
-    _guardianPhoneCtrl.dispose();
-    _secondaryPhoneCtrl.dispose();
     super.dispose();
-  }
-
-  Future<void> _scanQr() async {
-    if (kIsWeb) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Camera QR scan is unavailable on web. Paste the QR text or enter the Device ID.',
-          ),
-        ),
-      );
-      return;
-    }
-    final scanned = await Navigator.of(context).push<String>(
-      MaterialPageRoute(builder: (_) => const _QrScanPage()),
-    );
-    if (scanned == null || scanned.trim().isEmpty) return;
-    final payload = DevicePairingPayload.parse(scanned);
-    setState(() {
-      _idCtrl.text = payload?.deviceId ?? scanned.trim();
-      if (_nickCtrl.text.trim().isEmpty && payload != null) {
-        _nickCtrl.text = payload.deviceId;
-      }
-    });
   }
 
   void _submit() {
     final payload = DevicePairingPayload.parse(_idCtrl.text);
     if (payload == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Enter a valid Device ID or QR payload.')),
+        const SnackBar(
+          content: Text('Enter a valid device number (e.g. 001) or Device ID.'),
+        ),
       );
       return;
     }
@@ -1220,35 +1202,15 @@ class _PairDeviceSheetState extends State<_PairDeviceSheet> {
       );
       return;
     }
-    final guardianPhone = _guardianPhoneCtrl.text.trim();
-    if (!GuardianPhone.isValid(guardianPhone)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(GuardianPhone.invalidMessage)),
-      );
-      return;
-    }
-    final secondary = _secondaryPhoneCtrl.text.trim();
-    if (secondary.isNotEmpty && !GuardianPhone.isValid(secondary)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Secondary ${GuardianPhone.invalidMessage}')),
-      );
-      return;
-    }
     final nick = _nickCtrl.text.trim().isEmpty
         ? payload.deviceId
         : _nickCtrl.text.trim();
-    final gName = _guardianNameCtrl.text.trim().isEmpty
-        ? 'Guardian'
-        : _guardianNameCtrl.text.trim();
     Navigator.pop(
       context,
       _PairFormResult(
         deviceId: payload.deviceId,
         nickname: nick,
         studentName: child,
-        guardianName: gName,
-        guardianMobile: guardianPhone,
-        secondaryGuardianMobile: secondary,
       ),
     );
   }
@@ -1288,8 +1250,8 @@ class _PairDeviceSheetState extends State<_PairDeviceSheet> {
             ),
             const SizedBox(height: 6),
             Text(
-              'Scan the sticker QR or enter the unique Device ID printed on '
-              'your ESP32. You register and manage devices here — admins only monitor.',
+              'Enter only the device number '
+              '(e.g. 1 or 001 → safewalk_device_001). Full IDs still work.',
               style: TextStyle(
                 fontFamily: _bf,
                 fontSize: 12,
@@ -1300,21 +1262,13 @@ class _PairDeviceSheetState extends State<_PairDeviceSheet> {
             const SizedBox(height: 16),
             TextField(
               controller: _idCtrl,
-              decoration: InputDecoration(
-                labelText: 'Device ID / QR Payload',
-                border: const OutlineInputBorder(),
-                suffixIcon: IconButton(
-                  tooltip: 'Scan QR',
-                  onPressed: _scanning ? null : () async {
-                    setState(() => _scanning = true);
-                    try {
-                      await _scanQr();
-                    } finally {
-                      if (mounted) setState(() => _scanning = false);
-                    }
-                  },
-                  icon: const Icon(Icons.qr_code_scanner_rounded),
-                ),
+              keyboardType: TextInputType.text,
+              decoration: const InputDecoration(
+                labelText: 'Device number / ID',
+                hintText: 'e.g. 001 or 1',
+                helperText:
+                    'Number only is enough — prefix is added automatically',
+                border: OutlineInputBorder(),
               ),
             ),
             const SizedBox(height: 12),
@@ -1334,38 +1288,6 @@ class _PairDeviceSheetState extends State<_PairDeviceSheet> {
               ),
             ),
             const SizedBox(height: 12),
-            TextField(
-              controller: _guardianNameCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Guardian Name',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _guardianPhoneCtrl,
-              keyboardType: TextInputType.phone,
-              decoration: const InputDecoration(
-                labelText: 'Guardian Mobile (Primary SOS SMS Recipient)',
-                helperText:
-                    'Primary mobile number that receives SOS/HELP SMS messages when this device triggers an emergency.',
-                hintText: '09XXXXXXXXX or +639…',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _secondaryPhoneCtrl,
-              keyboardType: TextInputType.phone,
-              decoration: const InputDecoration(
-                labelText: 'Secondary Mobile (Optional SOS SMS Recipient)',
-                helperText:
-                    'Optional additional mobile number that also receives SOS/HELP SMS messages when this device triggers an emergency.',
-                hintText: 'Optional',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 12),
             Container(
               width: double.infinity,
               padding: const EdgeInsets.all(12),
@@ -1375,9 +1297,9 @@ class _PairDeviceSheetState extends State<_PairDeviceSheet> {
                 border: Border.all(color: AppColors.border),
               ),
               child: Text(
-                'These mobile numbers will only receive emergency SOS/HELP '
-                'text messages from this device. They will not receive regular '
-                'GPS updates or routine notifications.',
+                'Guardian name and SOS SMS numbers are taken automatically '
+                'from your SafeWalk account (registration / profile). '
+                'Update them under Profile if needed.',
                 style: TextStyle(
                   fontFamily: _bf,
                   fontSize: 12,
@@ -1400,35 +1322,6 @@ class _PairDeviceSheetState extends State<_PairDeviceSheet> {
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _QrScanPage extends StatefulWidget {
-  const _QrScanPage();
-
-  @override
-  State<_QrScanPage> createState() => _QrScanPageState();
-}
-
-class _QrScanPageState extends State<_QrScanPage> {
-  bool _handled = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Scan device QR')),
-      body: MobileScanner(
-        onDetect: (capture) {
-          if (_handled) return;
-          final barcodes = capture.barcodes;
-          if (barcodes.isEmpty) return;
-          final raw = barcodes.first.rawValue;
-          if (raw == null || raw.trim().isEmpty) return;
-          _handled = true;
-          Navigator.pop(context, raw.trim());
-        },
       ),
     );
   }
